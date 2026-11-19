@@ -360,6 +360,7 @@ class _Decode:
                     peak=peak,
                     pos=pos,
                     active=active,
+                    position_keys=tuple(tuple(tracer.keys[i]) for i in dyn_indices),
                 )
                 plan = plan_object_restoration(feats, restore_cfg)
                 logger.info(

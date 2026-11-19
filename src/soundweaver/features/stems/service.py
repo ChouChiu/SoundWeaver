@@ -55,6 +55,7 @@ def split_stems(
     adm: Path | None,
     speakers: SpeakerLayout | None,
     remove_bed_placeholders: bool = False,
+    restore_objects: bool = True,
     multichannel: str = "none",
     mono_channels: tuple[str, ...] = (),
     cicp: int = 13,
@@ -95,6 +96,7 @@ def split_stems(
             lambda f: report(round(f * _ATMOS_DECODE), t("step.decode_atmos_progress", percent=f)),
             layout=speakers or DEFAULT_ATMOS, speakers=need_pcm, adm=adm,
             remove_bed_placeholders=remove_bed_placeholders,
+            restore_objects=restore_objects,
         )  # fmt: skip
         audio, start = decoded.speakers, _ATMOS_DECODE
     elif mpegh.is_mpegh_file(source):
@@ -180,6 +182,7 @@ def split_step(
     adm: Path | None,
     speakers: SpeakerLayout | None,
     remove_bed_placeholders: bool = False,
+    restore_objects: bool = True,
     multichannel: str = "none",
     mono_channels: tuple[str, ...] = (),
     cicp: int = 13,
@@ -199,6 +202,7 @@ def split_step(
             adm=adm,
             speakers=speakers,
             remove_bed_placeholders=remove_bed_placeholders,
+            restore_objects=restore_objects,
             multichannel=multichannel,
             mono_channels=mono_channels,
             cicp=cicp,

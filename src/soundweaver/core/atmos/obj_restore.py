@@ -1,8 +1,9 @@
-"""Stabilize and restore Dolby Atmos JOC / A-JOC dynamic objects beyond 15 slots.
+"""Stabilize and restore Dolby Atmos JOC / A-JOC dynamic coding slots.
 
-Dolby Atmos streaming codecs (E-AC-3 JOC and AC-4 A-JOC) pack up to 128 studio
-master tracks into at most 15 dynamic coding slots plus LFE.  Encoders achieve
-this by:
+Streaming encoders can pack multiple studio sources into shared coding slots.
+The slot count comes from the stream: A-JOC can carry e.g. 20 upmix signals
+and is not subject to an assumed 15-slot ceiling. Encoders may achieve packing
+by:
   1. Time-multiplexing different spatial sources onto shared slots (causing
      single-object slot-hopping and fragmented trajectories).
   2. Co-clustering simultaneously active nearby sources onto a single slot
@@ -39,6 +40,7 @@ from soundweaver.core.speakers import DEFAULT_ATMOS, SpeakerLayout
 from .adm import AdmFile, _BED_CHANNELS, _BED_SETS, _Track, _bed, pcm24
 from .adm_reader import PreparedADM
 from .oamd import Program, Render
+from .position_prior import PositionCandidate, collect_position_candidates
 from .render import object_gains
 from .trace import SILENCE_DB, Key, ObjectPath, ObjectTrace
 
@@ -75,6 +77,11 @@ class RestoreConfig:
     min_object_peak_db: float = -72.0
     quiet_fragment_peak_db: float = -30.0
     quiet_fragment_duration_s: float = 2.0
+    enable_position_prior: bool = True
+    position_radius: float = 0.025
+    position_min_duration_s: float = 0.25
+    position_min_dwell_s: float = 0.12
+    position_confidence: float = 0.70
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +109,7 @@ class SlotFeatures:
     peak: np.ndarray  # (M, T) float32
     pos: np.ndarray  # (M, T, 3) float32
     active: np.ndarray  # (M, T) bool
+    position_keys: tuple[tuple[Key, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +121,7 @@ class SplitNode:
     end_hop: int
     weights: np.ndarray  # (end_hop - start_hop,) float32 for branch 0
     parent_spans: tuple[RawSpan, ...]
+    bark_templates: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass(slots=True)
@@ -156,6 +165,7 @@ class RestorationPlan:
     hop_samples: int
     sample_rate: float
     hop_start_sample: int
+    position_candidates: tuple[PositionCandidate, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +427,7 @@ def extract_slot_features(
         peak=raw["peak"],
         pos=pos,
         active=active,
+        position_keys=tuple(tuple(keys) for keys in keys_per_slot),
     )
 
 
@@ -1442,6 +1453,7 @@ class _SplitCandidate:
     w: np.ndarray
     p1_tpl: np.ndarray
     p2_tpl: np.ndarray
+    use_global_templates: bool = False
 
 
 def _run_em_candidate(
@@ -1572,6 +1584,100 @@ def _run_em_candidate(
     )
 
 
+def _try_position_split(
+    pos: np.ndarray,
+    act: np.ndarray,
+    bark: np.ndarray,
+    rms: np.ndarray,
+    dt: float,
+    cfg: RestoreConfig,
+    candidates: tuple[PositionCandidate, ...],
+) -> _SplitCandidate | None:
+    """Test globally witnessed endpoints, including a constant local barycenter.
+
+    Geometry alone is never sufficient here: the two templates must be
+    distinguishable, improve on either single endpoint, and agree with the
+    spatial energy shares on almost all audible frames. Unexplained audio
+    keeps its original chain instead of being discarded or forced to an anchor.
+    """
+    audible = act & (rms >= 10.0 ** (cfg.silence_db / 20.0))
+    if np.count_nonzero(audible) * dt < cfg.split_min_duration_s:
+        return None
+    witnessed = [c for c in candidates if c.confirmed]
+    if len(witnessed) < 2:
+        return None
+    center = np.median(pos[audible], axis=0)
+    witnessed.sort(key=lambda c: float(np.linalg.norm(np.asarray(c.position) - center)))
+    witnessed = witnessed[:12]  # Bound pair fitting independently of whole-song duration.
+    p = pos.astype(np.float64)
+    spectrum = bark.astype(np.float64)
+    spectrum /= np.maximum(spectrum.sum(axis=1, keepdims=True), 1e-12)
+    norm = np.maximum(np.linalg.norm(spectrum, axis=1), 1e-12)
+    energy = np.where(audible, np.square(rms, dtype=np.float64), 0.0)
+    energy /= max(float(energy.sum()), 1e-12)
+    best: _SplitCandidate | None = None
+    tolerance = max(cfg.position_radius * 1.5, 0.025)
+    for i, left in enumerate(witnessed):
+        a = np.asarray(left.position)
+        tpl_a = left.spectrum.astype(np.float64)
+        for right in witnessed[i + 1:]:
+            b = np.asarray(right.position)
+            tpl_b = right.spectrum.astype(np.float64)
+            delta = a - b
+            distance = float(np.linalg.norm(delta))
+            if distance < max(cfg.split_min_sep, 3.0 * cfg.position_radius):
+                continue
+            similarity = float(np.dot(tpl_a, tpl_b) /
+                               max(np.linalg.norm(tpl_a) * np.linalg.norm(tpl_b), 1e-12))
+            if similarity > 0.85 or float(np.minimum(tpl_a, tpl_b).sum()) > 0.15:
+                continue  # Same/degenerate timbre: NNLS returning 0.5 proves nothing.
+            spatial = ((p - b) @ delta) / distance**2
+            projection = b + spatial[:, None] * delta
+            geometric = ((spatial >= -0.03) & (spatial <= 1.03) &
+                         (np.linalg.norm(p - projection, axis=1) <= tolerance))
+            if np.mean(geometric[audible]) < 0.95:
+                continue
+            audio = _nnls_2col(spectrum, tpl_a, tpl_b)
+            prediction = audio[:, None] * tpl_a + (1.0 - audio[:, None]) * tpl_b
+            error = np.linalg.norm(spectrum - prediction, axis=1) / norm
+            single_error = np.minimum(np.linalg.norm(spectrum - tpl_a, axis=1),
+                                      np.linalg.norm(spectrum - tpl_b, axis=1)) / norm
+            overlap = audible & (audio > 0.08) & (audio < 0.92)
+            if np.count_nonzero(overlap) * dt < cfg.position_min_dwell_s:
+                continue
+            improvement = 1.0 - float(np.mean(error[overlap]) /
+                                      max(np.mean(single_error[overlap]), 1e-12))
+            agreement = np.abs(audio - np.clip(spatial, 0.0, 1.0))
+            supported = geometric & (error <= 0.22) & (agreement <= 0.16)
+            if (np.mean(supported[audible]) < 0.95 or improvement < 0.55 or
+                    float(np.mean(error[audible])) > 0.12 or
+                    float(np.dot(energy, supported)) < 0.97 or
+                    float(np.dot(energy, error)) > 0.12):
+                continue
+            # Each child must have temporal support; an isolated template match
+            # is not a reason to create a new permanent object.
+            if any(np.count_nonzero(audible & (w > 0.08)) * dt < cfg.position_min_duration_s
+                   for w in (audio, 1.0 - audio)):
+                continue
+            confidence = min(left.confidence, right.confidence) * min(
+                improvement, 1.0 - float(np.mean(error[audible])),
+                1.0 - float(np.mean(agreement[audible])),
+            )
+            if confidence < cfg.split_confidence or (best and best.confidence >= confidence):
+                continue
+            w = np.clip(0.7 * audio + 0.3 * spatial, 0.0, 1.0)
+            w[w < 0.02] = 0.0
+            w[w > 0.98] = 1.0
+            best = _SplitCandidate(
+                confidence=confidence,
+                p1=np.broadcast_to(a, pos.shape).astype(np.float32).copy(),
+                p2=np.broadcast_to(b, pos.shape).astype(np.float32).copy(),
+                w=w.astype(np.float32), p1_tpl=tpl_a, p2_tpl=tpl_b,
+                use_global_templates=True,
+            )
+    return best
+
+
 def _try_split_stretch(
     pos: np.ndarray,
     act: np.ndarray,
@@ -1580,7 +1686,11 @@ def _try_split_stretch(
     fp: np.ndarray,
     dt: float,
     cfg: RestoreConfig,
+    candidates: tuple[PositionCandidate, ...] = (),
 ) -> _SplitCandidate | None:
+    anchored = _try_position_split(pos, act, bark, rms, dt, cfg, candidates)
+    if anchored is not None:
+        return anchored
     length = len(pos)
     act_idx = np.flatnonzero(act)
     if len(act_idx) < 12:
@@ -1771,6 +1881,7 @@ def decompose_coclustered_objects(
     chains: list[_LogicalChain],
     feats: SlotFeatures,
     cfg: RestoreConfig,
+    candidates: tuple[PositionCandidate, ...] = (),
 ) -> tuple[list[_LogicalChain], int]:
     """Detect and split co-clustered overlapping trajectories into separate objects."""
     if not cfg.enable_split or not chains:
@@ -1782,6 +1893,11 @@ def decompose_coclustered_objects(
     min_stretch_hops = max(12, round(cfg.split_min_duration_s / dt))
     min_peak_lin = 10.0 ** (cfg.min_object_peak_db / 20.0)
 
+    witnessed = [c for c in candidates if c.confirmed]
+    has_distinct_priors = any(
+        float(np.minimum(a.spectrum, b.spectrum).sum()) <= 0.15
+        for i, a in enumerate(witnessed) for b in witnessed[i + 1:]
+    )
     next_split_id = 0
     total_splits = 0
     current = list(chains)
@@ -1797,6 +1913,11 @@ def decompose_coclustered_objects(
                 next_round.append(ch)
                 continue
             pos, act, bark, rms, peak = _chain_arrays(ch, feats, t_len)
+            if not has_distinct_priors and np.any(act) and np.all(np.ptp(pos[act], axis=0) < 1e-6):
+                # Neither the moving residual gate nor the global-template gate
+                # can pass. Avoid rebuilding a full-song fingerprint array.
+                next_round.append(ch)
+                continue
             # Compute local fingerprints from chain's bark & parent slot auxiliary dims
             aux_flat = np.zeros((1, t_len, 3), dtype=np.float32)
             aux_harm = np.zeros((1, t_len), dtype=np.float32)
@@ -1836,7 +1957,7 @@ def decompose_coclustered_objects(
                     continue
 
                 cand = _try_split_stretch(
-                    pos[s0:s1], act[s0:s1], bark[s0:s1], rms[s0:s1], fp_chain[s0:s1], dt, cfg
+                    pos[s0:s1], act[s0:s1], bark[s0:s1], rms[s0:s1], fp_chain[s0:s1], dt, cfg, candidates
                 )
                 if cand is None:
                     sub_ch = _stretch_to_chain(
@@ -1846,7 +1967,6 @@ def decompose_coclustered_objects(
                         split_children.append(sub_ch)
                     continue
 
-                did_split_chain = True
                 depth_splits += 1
                 total_splits += 1
                 node = SplitNode(
@@ -1855,6 +1975,7 @@ def decompose_coclustered_objects(
                     end_hop=s1,
                     weights=cand.w,
                     parent_spans=tuple(spans_sub),
+                    bark_templates=(cand.p1_tpl, cand.p2_tpl) if cand.use_global_templates else None,
                 )
                 next_split_id += 1
 
@@ -1876,6 +1997,7 @@ def decompose_coclustered_objects(
                 pk2 = peak[s0:s1] * np.sqrt(np.clip(e_r2, 0.0, 1.0)).astype(np.float32)
                 a1 = act[s0:s1] & (cand.w > 0.03)
                 a2 = act[s0:s1] & ((1.0 - cand.w) > 0.03)
+                children_before = len(split_children)
 
                 for br, (c_pos, c_act, c_bark, c_rms, c_pk) in enumerate(
                     ((cand.p1, a1, b1, r1, pk1), (cand.p2, a2, b2, r2, pk2))
@@ -1903,6 +2025,17 @@ def decompose_coclustered_objects(
                     c_ch = _stretch_to_chain(sp_c, c_pos, c_act, c_rms, c_pk, c_fp, s0, s1, dt, cfg)
                     if c_ch is not None:
                         split_children.append(c_ch)
+
+                if cand.use_global_templates and len(split_children) - children_before != 2:
+                    # One child cannot inherit both sources without duplicating
+                    # PCM; keep the original span when global evidence cannot
+                    # materialize both branches.
+                    del split_children[children_before:]
+                    depth_splits -= 1
+                    total_splits -= 1
+                    continue
+                if len(split_children) > children_before:
+                    did_split_chain = True
 
             if did_split_chain and split_children:
                 next_round.extend(split_children)
@@ -1982,7 +2115,7 @@ def build_trajectory_keys(
                 keys.append((tk, max(0.0, tk - prev_t), xk, yk, zk, True))
                 prev_t = tk
         if e < t_len:
-            te = float(times[e])
+            te = float(0.5 * (times[e - 1] + times[e]))
             xe, ye, ze = (float(v) for v in pos[e - 1])
             keys.append((max(0.0, te), 0.0, xe, ye, ze, False))
     return keys
@@ -2038,9 +2171,10 @@ def plan_object_restoration(feats: SlotFeatures, cfg: RestoreConfig | None = Non
         + feats.hop_start_sample
     ) / feats.sample_rate
 
+    candidates = collect_position_candidates(feats, c) if c.enable_position_prior else ()
     tracklets = segment_slots(feats, c)
     chains = stitch_tracklets(tracklets, dt, c)
-    chains, splits = decompose_coclustered_objects(chains, feats, c)
+    chains, splits = decompose_coclustered_objects(chains, feats, c, candidates)
     chains = _pack_quiet_fragments(chains, feats, c)
 
     min_peak_lin = 10.0 ** (c.min_object_peak_db / 20.0)
@@ -2082,6 +2216,7 @@ def plan_object_restoration(feats: SlotFeatures, cfg: RestoreConfig | None = Non
         hop_samples=feats.hop_samples,
         sample_rate=feats.sample_rate,
         hop_start_sample=feats.hop_start_sample,
+        position_candidates=candidates,
     )
 
 
@@ -2167,6 +2302,7 @@ def separate_stretch_audio(
     *,
     hop_origin: float = 0.0,
     token: CancellationToken | None = None,
+    bark_templates: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Estimate source spectra from spatial energy shares and apply a soft Wiener mask."""
     x = np.asarray(audio_1d, dtype=np.float32)
@@ -2188,6 +2324,34 @@ def separate_stretch_audio(
     )
     centers = times * sr
     shares = np.interp(centers, hop_centers, w_curve).astype(np.float32)
+    if bark_templates is not None:
+        # Constant spatial shares carry no local solo observations. Use the
+        # witnessed global templates; divide integrated band power by bandwidth.
+        templates = np.asarray(bark_templates, dtype=np.float64)
+        if (templates.ndim != 2 or templates.shape[0] != 2 or
+                not np.all(np.isfinite(templates)) or np.any(templates < 0) or
+                np.any(templates.sum(axis=1) <= 0)):
+            raise ValueError("expected two finite nonnegative spectral templates")
+        fb, _, _ = _erb_filterbank(float(sr), nperseg, templates.shape[1])
+        density = templates / np.maximum(fb.sum(axis=1), 1e-12)
+        spectra = density @ fb
+        spectra /= np.maximum(spectra.sum(axis=1, keepdims=True), 1e-12)
+        for start in range(0, len(mix), 32):
+            if token is not None:
+                token.raise_if_cancelled()
+            bins = slice(start, start + 32)
+            src1 = spectra[0, bins, None] * shares
+            src2 = spectra[1, bins, None] * (1.0 - shares)
+            total = src1 + src2
+            mask = np.broadcast_to(shares, total.shape).copy()
+            np.divide(src1, total, out=mask, where=total > 1e-12)
+            mix[bins] *= mask
+        _, rec = signal.istft(
+            mix, fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap, boundary=True,
+        )
+        s1 = rec[:n_samples].astype(np.float32, copy=False)
+        return s1, x - s1
+
     power = mix.real**2 + mix.imag**2
     frame_power = power.sum(axis=0)
     # A partially padded window and a near-silent window are poor observations of timbre.
@@ -2371,6 +2535,7 @@ def write_restored_adm(
             c.sep_n_fft,
             hop_origin=node.start_hop * hop_out + start_out - ext0,
             token=token,
+            bark_templates=node.bark_templates,
         )
         split_cache[node.split_id] = (ext0, s1, s2)
         return ext0, s1, s2

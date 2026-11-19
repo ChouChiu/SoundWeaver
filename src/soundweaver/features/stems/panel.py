@@ -56,12 +56,20 @@ class StemsPanel(FeaturePanel):
             t("stems.adm_remove_bed_placeholders_tip"),
         )
         self._adm_project: Project | None = None
+        self.restore_ajoc = self.check(
+            "stem_restore_ajoc",
+            t("stems.restore_ajoc"),
+            False,
+            t("stems.restore_ajoc_tip"),
+        )
+        self.restore_ajoc.hide()
         self.remove_bed_placeholders.setEnabled(False)
         self.adm.toggled.connect(self._refresh_adm_options)
         self.remove_bed_placeholders.toggled.connect(self._refresh_adm_options)
         adm_options = QVBoxLayout()
         adm_options.addWidget(self.adm)
         adm_options.addWidget(self.remove_bed_placeholders)
+        adm_options.addWidget(self.restore_ajoc)
         self.binaural = self.check("stem_binaural", t("stems.binaural_text"), False)
         self.binaural.setToolTip(t("stems.binaural_tip"))
         self.av3a_encode = self.check("stem_av3a_encode", t("stems.av3a_text"), False)
@@ -217,8 +225,10 @@ class StemsPanel(FeaturePanel):
         )
 
     def _refresh_adm_options(self) -> None:
-        self.remove_bed_placeholders.setEnabled(self.adm.isEnabled() and self.adm.isChecked())
+        exporting = self.adm.isEnabled() and self.adm.isChecked()
+        self.remove_bed_placeholders.setEnabled(exporting)
         project = self._adm_project
+        self.restore_ajoc.setVisible(bool(exporting and project and project.info and project.info.codec == "ac4"))
         exists = bool(
             project
             and project.audio
@@ -378,6 +388,7 @@ class StemsPanel(FeaturePanel):
                 audio, out, kinds, self.crossover.value(),
                 atmos=info.atmos, adm=adm, speakers=project.speakers,
                 remove_bed_placeholders=compact_adm,
+                restore_objects=not export_adm or info.codec != "ac4" or self.restore_ajoc.isChecked(),
                 multichannel=mc, mono_channels=mono,
                 cicp=self._cicp(), binaural=binaural,
                 av3a_encode=av3a_enc, hoa_order=info.hoa_order,

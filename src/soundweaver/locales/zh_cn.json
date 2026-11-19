@@ -256,6 +256,8 @@
   "stems.adm_tip": "从杜比全景声音轨导出 24-bit 多声道 ADM BWF，包含声床、对象与三维轨迹。\n默认使用 Dolby Atmos Master ADM 规范。",
   "stems.adm_remove_bed_placeholders": "移除静音声床占位",
   "stems.adm_remove_bed_placeholders_tip": "仅移除为补齐声床布局而生成的静音轨，保留源声床和独立 LFE。\n以通用 ITU ADM 导出为 _adm_compact.wav。杜比母带交付请选择默认格式。",
+  "stems.restore_ajoc": "还原 A-JOC 复用槽里的声源",
+  "stems.restore_ajoc_tip": "默认保留 A-JOC 解出的对象及其原始轨迹。开启后尝试从复用槽里拆出更多声源。",
   "stems.layout_tip": "杜比全景声源渲染到的扬声器布局，决定可导出的分轨与声场视频的分轨暗化；\n床声道在没有对应扬声器的布局中按其位置摆放，ADM BWF 不受影响",
   "stems.crossover_tip": "低频段与高频段的分频截止频率",
   "stems.existing_suffix": "（已有）",

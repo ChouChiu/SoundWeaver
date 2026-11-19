@@ -515,6 +515,7 @@ class _Render:
                     peak=peak,
                     pos=pos,
                     active=active,
+                    position_keys=tuple(tuple(self.tracer.keys[i]) for i in dyn_indices),
                 )
                 plan = plan_object_restoration(feats, restore_cfg)
                 logger.info(
@@ -599,11 +600,16 @@ class _Render:
                         self.tracks.flush()
             elif len(joc_objects(meta)) != self.renderer.current.shape[0]:
                 raise Ac4Error(t("atmos.object_count_changed", frame=k))
-            if self.adm_path is not None and self.first_program is not None and (
+            # Roles must stay stable even without ADM output: feature rows and
+            # trajectory keys share this bed / ISF / dynamic partition.
+            if self.first_program is not None and (
                 meta.object_count != self.first_objects
                 or meta.program.bed_labels != self.first_program.bed_labels
+                or meta.program.isf_objects != self.first_program.isf_objects
+                or meta.program.isf_rings != self.first_program.isf_rings
+                or meta.program.dynamic_objects != self.first_program.dynamic_objects
             ):
-                raise Ac4Error(t("atmos.adm_layout_changed"))
+                raise Ac4Error(t("ac4.layout_changed", frame=k))
             self.tracer.metadata(k, meta)
             self.renderer.advance(meta, self.n)
         self.taken = max(self.taken, until)
