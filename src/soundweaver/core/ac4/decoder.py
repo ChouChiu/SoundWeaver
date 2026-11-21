@@ -18,7 +18,6 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
 
 from soundweaver.core import ffmpeg
 from soundweaver.core.atmos.bitstream import BitstreamError
@@ -341,6 +340,8 @@ class Resampler:
         return self._run(self.total, None)[:, :count]
 
     def _run(self, end: int, stretch: int | None) -> np.ndarray:
+        from scipy.signal import resample_poly
+
         begin = max(0, self.done - self.margin)
         y = resample_poly(
             self.buffer[:, begin - self.start : end - self.start], self.up, self.down, axis=1

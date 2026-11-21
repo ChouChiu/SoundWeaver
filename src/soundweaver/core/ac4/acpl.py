@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.signal import lfilter
 
 from soundweaver.core.atmos.bitstream import BitReader
 
@@ -239,6 +238,8 @@ class Module:
 
     def decorrelate(self, x: np.ndarray) -> np.ndarray:
         """Pseudocode 111: delay then all-pass IIR, per region, the state kept across frames."""
+        from scipy.signal import lfilter
+
         y = np.zeros_like(x)
         for r, (first, end, delay) in enumerate(_REGIONS):
             a = np.asarray(_DECORRELATORS[self.decorrelator][r])
@@ -253,6 +254,8 @@ class Module:
         peak held slot by slot and the two smoothers run as one-pole filters."""
         if not u.shape[1]:
             return u.copy()
+        from scipy.signal import lfilter
+
         energy = _DUCK_BANDS @ (u.real**2 + u.imag**2)  # [band, slot]
         peak = np.empty_like(energy)
         held = self.peak

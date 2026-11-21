@@ -266,7 +266,7 @@ class _Decode:
                             pending.append(pool.apply_async(decode_chunk, (job,)))
                         else:
                             playback_jobs.append(job)
-                            if done == 0:
+                            if len(pending) < delivered + self.workers:
                                 last = fill_core(job.stop, total)
                                 initial = replace(job, last=last, raw_rate=self.rate)
                                 pending.append(pool.apply_async(decode_chunk, (initial,)))
@@ -279,6 +279,17 @@ class _Decode:
                         # finished chunks ship while the scan keeps running
                         while delivered < len(pending) and pending[delivered].ready():
                             deliver(delivered)
+                            if fill_core is not None and len(pending) < min(
+                                len(playback_jobs), delivered + self.workers
+                            ):
+                                next_job = playback_jobs[len(pending)]
+                                last = fill_core(next_job.stop, total)
+                                pending.append(
+                                    pool.apply_async(
+                                        decode_chunk,
+                                        (replace(next_job, last=last, raw_rate=self.rate),),
+                                    )
+                                )
                     if adm is not None:
                         # keep the published timeline ahead of the playhead as the scan runs
                         adm.refresh()

@@ -5,12 +5,12 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
-from scipy.fft import irfft, rfft
-from scipy.signal import get_window
 
 
 @lru_cache(maxsize=16)
 def _hann_window(size: int, dtype_string: str) -> np.ndarray:
+    from scipy.signal import get_window
+
     return get_window("hann", size, fftbins=True).astype(np.dtype(dtype_string))
 
 
@@ -37,6 +37,8 @@ def stft(signal: np.ndarray, n_fft: int = 2048, hop: int = 512) -> np.ndarray:
     # `hop` times taller for nothing.
     frames = _frames(padded, n_fft, hop)
     window = _hann_window(n_fft, real_dtype.str)
+    from scipy.fft import rfft
+
     return rfft(frames * window, axis=1, workers=-1)
 
 
@@ -70,6 +72,8 @@ def istft(spectra: np.ndarray, hop: int = 512, length: int | None = None) -> np.
     real_dtype = np.dtype(np.float32 if frames.dtype == np.complex64 else np.float64)
     n_fft = 2 * (frames.shape[1] - 1)
     window = _hann_window(n_fft, real_dtype.str)
+    from scipy.fft import irfft
+
     output = _overlap_add(irfft(frames, n=n_fft, axis=1, workers=-1) * window, hop)
     normalizer = _window_sum(frames.shape[0], n_fft, hop, real_dtype.str)
     valid = normalizer > np.finfo(real_dtype).eps
