@@ -8,7 +8,7 @@ SoundWeaver 是一个多声道与杜比全景声（Dolby Atmos）制作工具：
 
 ### 系统依赖
 - **Python** 3.11+
-- **FFmpeg**（需启用 `libvpx-vp9`；推荐支持 `h264_nvenc` / `hevc_nvenc` 硬件加速）
+- **FFmpeg**（需加入系统 `PATH`，并启用 `libvpx-vp9`；推荐支持 `h264_nvenc` / `hevc_nvenc` 硬件加速；可在「设置」页查看环境与硬件加速状态）
 - **Bun** 1.1+（构建渲染器）
 - **CMake + Ninja**（构建原生音频组件时需要）
 
@@ -48,7 +48,9 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 - **内置 E-AC-3 JOC 软解**：基于 ETSI TS 103 420 直接从码流重构空间音频对象，支持流媒体常见的 5.1 核心下混 JOC 码流
 - **内置 AC-4 软解**：按 ETSI TS 103 190 实现（频谱解码、立体声与多声道矩阵、IMDCT 块切换、A-SPX、A-CPL），解码结果缓存为 FLAC 供分轨、波形与播放器视频复用；支持裸 `.ac4` 码流。解码结果已与同曲 E-AC-3 版本及 Dolby 测试码流的 AAC / DD+ 参考对照验证
 - **AC-4 杜比全景声（A-JOC）**：对象由下混信号经 A-JOC 重建，复用 E-AC-3 全景声的同一套渲染器，扬声器渲染、声场视频与 ADM BWF 导出均可用；已用真实母带验证 7.1.4 渲染逐声道相关度与电平一致性。沉浸式声道元素（声道模式 11 以上）暂不支持
-- **12 种渲染布局**：2.0、5.1、7.1、5.1.4、7.1.4 到 9.1.6，按对象位置做恒功率房间声像；渲染到 2.0 / 5.1 / 7.1 时套用码流自带的 trim 修剪并遵守对象的区域约束；ISF 对象按环形布局定位
+- **13 种渲染布局**：2.0、5.1、5.1.2–5.1.6、7.1–7.1.6、9.1.2–9.1.6 与 22.2，按对象位置做恒功率房间声像；渲染到 2.0 / 5.1 / 7.1 时套用码流自带的 trim 修剪并遵守对象的区域约束；ISF 对象按环形布局定位
+- **多声道母带与单声道导出**：支持按目标布局导出多声道 WAV / CAF 母带，或按人耳层 / 空中层快捷勾选导出独立单声道 WAV 通道
+- **Audio Vivid（`.av3a`）编解码**：支持解码 Audio Vivid 码流，并将声床或 HOA PCM 音频编码为 AVS3-P3 `.av3a` 码流
 - **常用分轨提取**：人声（中置）、伴奏（前置去人声）、环绕、顶置、低频（LFE）及高低频分音；立体声音源支持 Mid/Side 与人声伴奏分离
 - **零相位分频**：高低频分轨各为 24 dB/oct、交越点 -6 dB，二者相加逐样本还原且互无延迟
 - **ADM BWF 母带导出**：默认 Dolby Atmos Master ADM Profile v1.1，含空间对象轨迹；勾选「移除静音声床占位」可将通用 ITU ADM（保留独立 LFE）另存为 `*_adm_compact.wav`
@@ -57,11 +59,17 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 
 ### 视频可视化生成
 
-- **Apple Music 风格播放器视频**（`.mkv` / `.webm`）：横屏左封面右歌词、竖屏自适应手机布局；Mesh Gradient 流体渐变（可随 50–120 Hz 低频律动）、动态色块与透明背景；逐帧 FFT 频谱、曲目信息、进度条与 Dolby Atmos 徽标；自动过滤歌词首尾的制作人员与版权声明
+- **Apple Music 风格播放器视频**（`.mkv` / `.webm`）：横屏左封面右歌词、竖屏自适应手机布局；Mesh Gradient 流体渐变（可随 50–120 Hz 低频律动）、动态色块与透明背景；逐帧 FFT 频谱、曲目信息、进度条与 Dolby Atmos 徽标；自动过滤歌词首尾的制作人员与版权声明；支持按当前参数低分辨率实时渲染片段预览
 - **逐字动态歌词视频**（`.webm`）：单行居中动态字幕，逐字平滑高亮与淡入淡出，VP9 透明通道可直接叠加进剪辑轨道
 - **3D 空间声场可视化**（`.webm`）：实时展示全景声与 360RA 对象的三维位置、电平光晕与运动轨迹，支持按分轨联动暗化
 - **水平滚动波形**（`.mp4`）：双声道上下分轨滚动，中央固定播放头，左侧高亮、右侧暗化，经动态范围压缩强化细节
 - **封面渐变背景**（`.png`）：k-means 提取封面主色调并向下平滑压暗，用作视频底图
+
+### 播放器与 3D 监视
+
+- **实时空间音频播放**：内置播放列表与播放条，支持普通音频、Dolby Atmos（E-AC-3 JOC / AC-4 A-JOC）、360RA 与 Audio Vivid 实时解码播放，并同步显示 TTML 逐字歌词
+- **通道与对象监听**：支持按扬声器通道或空间对象单独静音（Mute）、独奏（Solo）及一键清除
+- **3D 声场监视器**：支持房间视图（杜比工作室 + 头模 / 房间 / Logic Pro 网格）与 360RA 球面视图，支持多视角切换与全窗口模式（`Esc` 退出）
 
 ### 批量与专辑模式
 
@@ -74,10 +82,14 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 | 操作 | 方式 / 快捷键 | 说明 |
 | :--- | :--- | :--- |
 | **导入素材** | 直接拖拽 | 音频（`.m4a`（含 AC-4）/ `.ac4` / `.eac3` / `.wav` 等）、封面图片、动态视频封面或 `.ttml` 歌词 |
+| **打开音频** | `Ctrl + O` | 在单曲页面选择音频文件 |
+| **选择封面** | `Ctrl + Shift + O` | 选择封面图片或动态视频封面 |
+| **选择歌词** | `Ctrl + L` | 选择 TTML 逐字歌词文件 |
 | **开始任务** | `Ctrl + Enter` | 将勾选的产物加入队列并开始处理 |
-| **中止任务** | `Esc` | 取消当前正在执行的任务 |
+| **中止任务 / 退出全屏** | `Esc` | 取消当前正在执行的任务；无运行中任务时退出全窗口 3D 监视 |
 | **添加单曲** | `Ctrl + Shift + B` | 在批量页面添加单曲音频 |
 | **导入专辑** | `Ctrl + Shift + M` | 导入整个专辑目录并开启专辑模式 |
+| **移除音轨** | `Delete` | 在批量列表或播放列表中移除所选音轨 |
 | **打开产物** | 双击已完成任务 | 在任务与日志面板用系统默认程序打开输出文件 |
 
 ## 性能与渲染机制
@@ -97,7 +109,7 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 - `features/`：`source` 与 `batch` 将素材整理为 `Project`；`monitor` 管理播放列表、播放条与空间监视；`tasks` 管理任务视图、日志与 Qt 工作线程。分轨、渐变、波形、歌词、播放器视频与声场各有 `panel.py`（Qt 面板）和独立于 Qt 的 `service.py`（生成并执行输出步骤），功能之间不互相引用，只通过 `core.project.PlanContext` 通信
 - `ui/`：共用 Fluent 控件、主题色、字体、间距与键盘焦点样式；`feature_registry.py` 注册输出面板并规定顺序，`export_workflow.py` 组装单曲与批量导出预检，主窗口负责导航、确认对话框与执行状态｜[Fluent 2 布局](https://fluent2.microsoft.design/layout) · [可访问性](https://fluent2.microsoft.design/accessibility)
 - `core/`：`planning.py` 定义规划合约与路径检查，`runner.py` 执行任务并控制并行与取消；`playback_source.py` 按格式准备 PCM 与对象元数据，`playback_mix.py` 负责混音与电平，`playback.py` 管理 Qt 音频设备；`atmos/` 与 `ac4/` 是两套规范实现的位流解码器
-- `core/codecs/` 与 `native/`：编解码原生组件（交接与迁移结论见 [docs/HANDOFF.md](docs/HANDOFF.md)）；`adm_bwf.py` 是 ADM 写入器共用的容器层，`mpegh_adm.py` 负责 360RA 对象轨道与声床
+- `core/codecs/` 与 `native/`：编解码原生组件（交接与迁移结论见 [HANDOFF.md](HANDOFF.md)）；`adm_bwf.py` 是 ADM 写入器共用的容器层，`mpegh_adm.py` 负责 360RA 对象轨道与声床
 - `renderer/src/`：按歌词（`page/`）、播放器（`player/`）、声场（`soundfield/`）与实时监视（`monitor/`）组织，共用场景工具与浏览器导出流程在 `shared/` 与 `cli/`
 
 ## 开源许可
