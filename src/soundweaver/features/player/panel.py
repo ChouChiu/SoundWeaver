@@ -96,6 +96,8 @@ class PlayerPanel(FeaturePanel):
         self.preview_progress.setFixedWidth(140)
         self.preview_progress.hide()
         self.preview_status = CaptionLabel()
+        self.preview_status.setWordWrap(True)
+        fluent.secondary(self.preview_status)
         return widgets.section(
             t("section.preview"),
             widgets.hbox(
@@ -134,6 +136,8 @@ class PlayerPanel(FeaturePanel):
         # the stem to mix in, by kind, so every track of a batch takes the same one
         self._audio_key = ORIGINAL
         self.audio_track = fluent.ComboBox()
+        widgets.focus_ring(self.audio_track)
+        self.audio_track.setAccessibleName(t("player.audio_track_tip"))
         self.audio_track.setToolTip(t("player.audio_track_tip"))
         self.audio_track.activated.connect(self._audio_track_picked)
         self.fast_capture = self.check(
@@ -279,7 +283,6 @@ class PlayerPanel(FeaturePanel):
         )
         self.remaining = self.check("pl_remaining", t("player.show_remaining"), d.show_remaining)
         self.quality_tag = self.edit("pl_quality_tag", t("player.quality_tag_placeholder"))
-        self.quality_tag.setMinimumWidth(320)
         self.show_tag = self.check("pl_show_tag", t("player.show_tag"), True)
         self.show_tag.toggled.connect(self._sync_enabled)
         return widgets.section(
@@ -441,7 +444,7 @@ class PlayerPanel(FeaturePanel):
         project = self._project
         problem = self.problem(PlanContext(project)) if project else t("player.prompt_pick_input")
         if problem:
-            self.preview_status.setText(problem)
+            self._set_preview_status(problem, problem=True)
             return
         if project is None:
             return
@@ -471,12 +474,16 @@ class PlayerPanel(FeaturePanel):
         self.preview_button.setText(t("action.cancel"))
         self.preview_progress.setValue(0)
         self.preview_progress.show()
-        self.preview_status.setText(t("status.preparing"))
+        self._set_preview_status(t("status.preparing"))
         self._job.start()
+
+    def _set_preview_status(self, text: str, *, problem: bool = False) -> None:
+        fluent.secondary(self.preview_status, problem=problem)
+        self.preview_status.setText(text)
 
     def _preview_progress(self, value: int, message: str) -> None:
         self.preview_progress.setValue(value)
-        self.preview_status.setText(message)
+        self._set_preview_status(message)
 
     def _preview_done(self, path: Path | None, error: str) -> None:
         self._job = None
@@ -489,11 +496,11 @@ class PlayerPanel(FeaturePanel):
                 logger.error("player preview failed: %s", error)
                 # the first line in the row; all of it in the tooltip and the log
                 first = error.strip().splitlines()[0]
-                self.preview_status.setText(t("player.preview_failed", error=first))
+                self._set_preview_status(t("player.preview_failed", error=first), problem=True)
             else:
-                self.preview_status.setText(t("status.cancelled"))
+                self._set_preview_status(t("status.cancelled"))
             return
-        self.preview_status.setText("")
+        self._set_preview_status("")
         if self._dialog is None:
             self._dialog = VideoPreview(self.window())
         self._dialog.play(path)

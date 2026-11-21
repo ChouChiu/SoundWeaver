@@ -232,7 +232,7 @@ class MainWindow(FluentWindow):
             header = PageHeader(panel)
             self.headers.append(header)
             route = f"{ROUTE_OUTPUT}{index}"
-            page = _scroll_page(route, header, widgets.hint_label(panel.description), panel)
+            page = _scroll_page(route, header, panel)
             self._add_route(route, panel.icon, panel.title_key, page)
 
         self._add_route(
@@ -343,14 +343,8 @@ class MainWindow(FluentWindow):
         input_layout.addWidget(self.mode_bar)
         input_layout.addLayout(self.mode)
 
-        heading = QWidget()
-        title = QVBoxLayout(heading)
-        title.setContentsMargins(0, 0, 0, 0)
-        title.setSpacing(widgets.ROW_SPACING)
-        title.addWidget(TitleLabel(t("inputs.title")))
-        title.addWidget(widgets.hint_label(t("inputs.hint")))
         body = widgets.AdaptiveColumns(primary, outputs, breakpoint=800)
-        return _scroll_page(ROUTE_INPUTS, heading, body, stretch_last=True)
+        return _scroll_page(ROUTE_INPUTS, TitleLabel(t("inputs.title")), body, stretch_last=True)
 
     def switchTo(self, interface: QWidget) -> None:
         view = self.stackedWidget.view

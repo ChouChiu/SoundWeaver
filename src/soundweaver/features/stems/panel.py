@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QSettings, QSignalBlocker
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout
-from qfluentwidgets import CheckBox, CompactDoubleSpinBox, PushButton
+from qfluentwidgets import CheckBox, CompactDoubleSpinBox, HyperlinkButton
 
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.codecs import av3a, mpegh
@@ -80,6 +80,7 @@ class StemsPanel(FeaturePanel):
         self.crossover.setSuffix(" Hz")
         self.crossover.setValue(DEFAULT_CROSSOVER_HZ)
         widgets.fixed_width(self.crossover)
+        widgets.focus_ring(self.crossover)
         self.crossover.setToolTip(t("stems.crossover_tip"))
         self.remember("crossover", self.crossover)
         self.adm = self.check("stem_adm", t("stems.adm_text"), False)
@@ -105,6 +106,7 @@ class StemsPanel(FeaturePanel):
             "none",
         )
         self.layout_box = fluent.ComboBox()
+        widgets.focus_ring(self.layout_box)
         for speakers in LAYOUTS:
             self.layout_box.addItem(speakers.name, speakers.name)
         self.layout_box.setCurrentIndex(self.layout_box.findData(DEFAULT_ATMOS.name))
@@ -112,6 +114,7 @@ class StemsPanel(FeaturePanel):
         self.layout_box.currentIndexChanged.connect(self._layout_picked)
 
         self.cicp_box = fluent.ComboBox()
+        widgets.focus_ring(self.cicp_box)
         for cid in mpegh.SUPPORTED_CICP:
             lay = mpegh.CICP_LAYOUTS[cid]
             self.cicp_box.addItem(f"CICP {cid}: {lay.label}", cid)
@@ -125,16 +128,21 @@ class StemsPanel(FeaturePanel):
         self.mono_grid.setHorizontalSpacing(widgets.PAIR_GAP // 2)
         self.mono_grid.setVerticalSpacing(widgets.ROW_SPACING)
         mono_btns = QHBoxLayout()
-        mono_btns.setSpacing(6)
-        self.btn_mono_all = PushButton(t("stems.mono_all"))
-        self.btn_mono_ear = PushButton(t("stems.mono_ear"))
-        self.btn_mono_top = PushButton(t("stems.mono_height"))
-        self.btn_mono_none = PushButton(t("stems.mono_none"))
+        mono_btns.setSpacing(widgets.INLINE_SPACING)
+        self.btn_mono_all = HyperlinkButton()
+        self.btn_mono_all.setText(t("stems.mono_all"))
+        self.btn_mono_ear = HyperlinkButton()
+        self.btn_mono_ear.setText(t("stems.mono_ear"))
+        self.btn_mono_top = HyperlinkButton()
+        self.btn_mono_top.setText(t("stems.mono_height"))
+        self.btn_mono_none = HyperlinkButton()
+        self.btn_mono_none.setText(t("stems.mono_none"))
         self.btn_mono_all.clicked.connect(lambda: self._select_mono("all"))
         self.btn_mono_ear.clicked.connect(lambda: self._select_mono("ear"))
         self.btn_mono_top.clicked.connect(lambda: self._select_mono("top"))
         self.btn_mono_none.clicked.connect(lambda: self._select_mono("none"))
         for b in (self.btn_mono_all, self.btn_mono_ear, self.btn_mono_top, self.btn_mono_none):
+            widgets.focus_ring(b)
             mono_btns.addWidget(b)
         mono_btns.addStretch(1)
         mono_box = QVBoxLayout()

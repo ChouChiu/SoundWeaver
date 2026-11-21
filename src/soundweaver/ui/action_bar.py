@@ -57,6 +57,7 @@ class ActionBar(widgets.Card):
         buttons.setSpacing(widgets.INLINE_SPACING)
         buttons.addStretch(1)
         for button in (self.open_dir_btn, self.cancel_btn, self.start_btn):
+            widgets.focus_ring(button)
             buttons.addWidget(button)
         self._body.addWidget(self._commands)
         self.set_body(self._body)

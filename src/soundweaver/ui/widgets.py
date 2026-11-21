@@ -367,6 +367,18 @@ def size_row(width: CompactSpinBox, height: CompactSpinBox) -> QHBoxLayout:
     return hbox(width, "×", height, spacing=INLINE_SPACING)
 
 
+def paint_empty_hint(view: QAbstractItemView, text: str) -> None:
+    """Draw centered dim placeholder text inside an empty item view."""
+    painter = QPainter(view.viewport())
+    painter.setPen(fluent.dim())
+    painter.drawText(
+        view.viewport().rect().adjusted(16, 16, -16, -16),
+        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+        text,
+    )
+    painter.end()
+
+
 class HintTree(TreeWidget):
     """A tree that says what belongs in it while it is empty."""
 
@@ -377,16 +389,23 @@ class HintTree(TreeWidget):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if self.topLevelItemCount():
-            return
-        painter = QPainter(self.viewport())
-        painter.setPen(fluent.dim())
-        painter.drawText(
-            self.viewport().rect().adjusted(16, 16, -16, -16),
-            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-            self.empty_text,
-        )
-        painter.end()
+        if not self.topLevelItemCount():
+            paint_empty_hint(self, self.empty_text)
+
+
+class HintList(DirectListWidget):
+    """A list that says what belongs in it while it is empty."""
+
+    def __init__(
+        self, empty_text: str, parent: QWidget | None = None, *, transparent: bool = False
+    ) -> None:
+        super().__init__(parent, transparent=transparent)
+        self.empty_text = empty_text
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.count():
+            paint_empty_hint(self, self.empty_text)
 
 
 # a framed box for a picture, readable as a box even while empty
@@ -666,7 +685,7 @@ class TrackList(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.list = DirectListWidget()
+        self.list = HintList(t("widgets.empty_tracks"))
         # Single selection keeps a visible keyboard focus indicator, and Space
         # toggles the current row's check state (Qt's default for checkable items).
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -712,7 +731,11 @@ class TrackList(QWidget):
             item = QListWidgetItem(track.text)
             item.setData(Qt.ItemDataRole.UserRole, track.key)
             item.setToolTip(track.tooltip)
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsSelectable
+            )
             on = track.key in checked
             item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
             item.setData(_PENDING, track.pending)

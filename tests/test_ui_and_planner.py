@@ -194,7 +194,7 @@ class UiAndPlannerTests(unittest.TestCase):
         win = MainWindow()
         try:
             win.show()
-            win.resize(920, 680)
+            win.resize(920, 560)
             win._go("output0")
             self.app.processEvents()
             stems = win.stackedWidget.currentWidget()

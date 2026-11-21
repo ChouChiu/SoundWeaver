@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal, SignalInstance
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, ToggleButton, setCustomStyleSheet, themeColor
+from qfluentwidgets import CaptionLabel, ToggleButton, isDarkTheme, setCustomStyleSheet, themeColor
 
 from soundweaver.core.i18n import t
 from soundweaver.core.playback_mix import SILENCE_DB
@@ -76,13 +76,20 @@ class LevelBar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        track_rect = QRectF(0, 2, w, h - 4)
-        p.setPen(Qt.PenStyle.NoPen)
+        dark = isDarkTheme()
+        track_rect = QRectF(0.5, 2.5, w - 1, h - 5) if not dark else QRectF(0, 2, w, h - 4)
+        p.setPen(Qt.PenStyle.NoPen if dark else QPen(fluent.stroke_card(), 0.8))
         p.setBrush(fluent.surface_subtle())
         p.drawRoundedRect(track_rect, 3, 3)
         frac = max(0.0, min(1.0, (self._db + 60.0) / 60.0))
         if frac > 0.0:
-            col = QColor(229, 72, 77) if self._db > -1.0 else self._color
+            if self._db > -1.0:
+                col = QColor(229, 72, 77)
+            elif dark:
+                col = self._color
+            else:
+                col = self._color.darker(155 if self._color.lightnessF() > 0.55 else 125)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(QRectF(0, 2, w * frac, h - 4), 3, 3)
 
