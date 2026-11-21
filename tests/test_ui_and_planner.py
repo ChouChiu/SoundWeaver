@@ -23,19 +23,16 @@ from qfluentwidgets import FluentWindow
 
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.codecs.mpegh import cicp_layout
-from soundweaver.core.paths import atomic_output
 from soundweaver.core.pcm import AudioData
-from soundweaver.core.planning import dir_problem
-from soundweaver.core.playback import ObjectSnapshot, PlaybackEngine
+from soundweaver.core.planning import build_batch_plan, find_target_clash
 from soundweaver.core.playback_buffer import BLOCK, PlaybackBuffer
+from soundweaver.core.playback_mix import ObjectSnapshot
 from soundweaver.core.playback_source import PlaybackSource
 from soundweaver.core.project import PlanContext, Project
 from soundweaver.core.speakers import BY_NAME
 from soundweaver.core.task import Step
-from soundweaver.features.batch.planner import build_batch_plan, find_target_clash
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist_metadata import TrackMetadata
-from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers
 from soundweaver.features.source.inspector import StreamInspectorDialog
 from soundweaver.features.stems.panel import StemsPanel
 from soundweaver.features.tasks.panel import TasksPage
@@ -444,8 +441,8 @@ class UiAndPlannerTests(unittest.TestCase):
         engine.track_finished.connect(lambda: events.append(engine._sink.in_callback))
         try:
             with (
-                patch("soundweaver.core.playback.QAudioSink", Sink),
-                patch("soundweaver.core.playback.QMediaDevices.defaultAudioOutput"),
+                patch("soundweaver.features.monitor.playback.QAudioSink", Sink),
+                patch("soundweaver.features.monitor.playback.QMediaDevices.defaultAudioOutput"),
             ):
                 engine.play()
                 self.assertEqual(events, [])
@@ -471,7 +468,7 @@ class UiAndPlannerTests(unittest.TestCase):
             return PlaybackSource(AudioInfo(2, 1.0), ("L", "R"), resources)
 
         try:
-            with patch("soundweaver.core.playback.prepare_playback", prepare):
+            with patch("soundweaver.features.monitor.playback.prepare_playback", prepare):
                 engine.load(Path("old.wav"), auto_play=False)
                 self.assertTrue(started.wait(2))
                 engine.stop()
@@ -552,44 +549,27 @@ class UiAndPlannerTests(unittest.TestCase):
             win.deleteLater()
             self.app.processEvents()
 
-
-class MonitorSpeakerTests(unittest.TestCase):
-    def test_meter_indices_follow_pcm_order_in_both_projections(self) -> None:
-        surround = BY_NAME["5.1"]
-        room = {speaker.name: speaker.channel for speaker in room_speakers(surround)}
-        self.assertEqual(room, {name: surround.index[name] for name in surround.positions})
-        self.assertEqual(room["Ls"], 4)  # LFE occupies index 3 without a room marker
-
-        layout = cicp_layout(13)
-        dome = {speaker.name: speaker.channel for speaker in spherical_speakers(layout)}
-        self.assertEqual(dome, {
-            speaker.name: i for i, speaker in enumerate(layout.speakers) if not speaker.is_lfe
-        })
-
-
-class OutputPathTests(unittest.TestCase):
-    def test_existing_file_ancestor_blocks_directory_creation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp) / "file"
-            file.touch()
-            self.assertIsNotNone(dir_problem(file / "child" / "output"))
-            self.assertIsNone(dir_problem(Path(tmp) / "new" / "output"))
-
-    def test_atomic_output_keeps_independent_temporary_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "output.wav"
-            target.write_bytes(b"original")
-            neighbor = target.with_name(".output.partial.wav")
-            neighbor.write_bytes(b"source")
-            with atomic_output(target) as first:
-                self.assertEqual(first.suffix, target.suffix)
-                first.write_bytes(b"complete")
-                with self.assertRaises(ValueError), atomic_output(target) as second:
-                    self.assertNotEqual(first, second)
-                    second.write_bytes(b"aborted")
-                    raise ValueError
-                self.assertFalse(second.exists())
-                self.assertEqual(first.read_bytes(), b"complete")
-                self.assertEqual(target.read_bytes(), b"original")
-            self.assertEqual(target.read_bytes(), b"complete")
-            self.assertEqual(neighbor.read_bytes(), b"source")
+    def test_playback_engine_caches_channel_mask_between_callbacks(self) -> None:
+        engine = PlaybackEngine()
+        engine._source = PlaybackSource(
+            AudioInfo(2, 1.0), ("L", "R"), ExitStack(),
+            audio=AudioData(np.zeros((2, 16), dtype=np.float32), 48000),
+        )
+        engine._total_frames = 16
+        engine._playing = True
+        try:
+            with patch(
+                "soundweaver.features.monitor.playback.channel_mask",
+                wraps=lambda c, m, s: np.ones(c, dtype=np.float32),
+            ) as mock_mask:
+                engine._pull_stereo(4)
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 1)
+                engine.toggle_channel_mute(0)
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 2)
+                engine.clear_ms()
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 3)
+        finally:
+            engine.shutdown()

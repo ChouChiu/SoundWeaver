@@ -28,6 +28,7 @@ from soundweaver.core.encoders import encoder_available
 from soundweaver.core.i18n import LANGUAGE_NAMES, get_language, t
 from soundweaver.core.paths import WORK_ROOT, cache_dir, sweep_scratch
 from soundweaver.ui import widgets
+from soundweaver.ui.background import Latest
 from soundweaver.ui.fluent import (
     ACCENT_AUTO,
     ACCENT_PRESETS,
@@ -67,6 +68,9 @@ class SettingsPage(QWidget):
 
     def __init__(self, shortcuts: Sequence[QAction], parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._running = False
+        self._nvenc_probe = Latest(self)
+        self._cache_cleaner = Latest(self)
         scroll = DirectScrollArea(self)
         scroll.setWidgetResizable(True)
         container = QWidget()
@@ -105,9 +109,7 @@ class SettingsPage(QWidget):
 
     def _general_group(self, parent: QWidget) -> SettingCardGroup:
         group = SettingCardGroup(t("settings.group_general"), parent)
-        language = SettingCard(
-            FluentIcon.LANGUAGE, t("settings.language"), t("settings.language_desc"), group
-        )
+        language = SettingCard(FluentIcon.LANGUAGE, t("settings.language"), None, group)
         self.combo_lang = self._combo(
             language, [(name, code) for code, name in LANGUAGE_NAMES.items()], get_language()
         )
@@ -118,7 +120,7 @@ class SettingsPage(QWidget):
         self._trailing(language, self.combo_lang)
         group.addSettingCard(language)
 
-        theme = SettingCard(FluentIcon.BRUSH, t("settings.theme"), t("settings.theme_desc"), group)
+        theme = SettingCard(FluentIcon.BRUSH, t("settings.theme"), None, group)
         self.combo_theme = self._combo(
             theme,
             [
@@ -135,9 +137,7 @@ class SettingsPage(QWidget):
         self._trailing(theme, self.combo_theme)
         group.addSettingCard(theme)
 
-        accent = SettingCard(
-            FluentIcon.PALETTE, t("settings.accent"), t("settings.accent_desc"), group
-        )
+        accent = SettingCard(FluentIcon.PALETTE, t("settings.accent"), None, group)
         self.combo_accent = self._combo(
             accent,
             [(t("settings.accent_auto"), ACCENT_AUTO)]
@@ -172,29 +172,29 @@ class SettingsPage(QWidget):
         self._trailing(card, badge)
         group.addSettingCard(card)
 
-        nvenc = ffmpeg_ok and (encoder_available("h264_nvenc") or encoder_available("hevc_nvenc"))
-        card = SettingCard(
+        self._nvenc_card = SettingCard(
             FluentIcon.SPEED_HIGH,
             t("settings.encoders_status"),
-            t("settings.encoders_nvenc_available")
-            if nvenc
-            else t("settings.encoders_software_only"),
+            t("settings.encoders_software_only"),
             group,
         )
-        badge = (
-            InfoBadge.success(t("settings.status_ready"), parent=card)
-            if nvenc
-            else InfoBadge.warning(t("settings.status_software"), parent=card)
+        self._nvenc_badge = InfoBadge.warning(
+            t("settings.status_software"), parent=self._nvenc_card
         )
-        self._trailing(card, badge)
-        group.addSettingCard(card)
+        self._trailing(self._nvenc_card, self._nvenc_badge)
+        group.addSettingCard(self._nvenc_card)
+        if ffmpeg_ok:
+            self._nvenc_probe.run(
+                lambda: encoder_available("h264_nvenc") or encoder_available("hevc_nvenc"),
+                self._show_nvenc,
+            )
 
         engines = available_engines()
         av3a_ok = engines["av3a"].available
         enc_ok = engines["vivid_encode"].available
         mpegh_ok = engines["mpegh"].available
         spatial_ok = av3a_ok and mpegh_ok
-        ready, missing = t("settings.status_ready"), t("settings.state_missing")
+        ready, missing = t("settings.status_ready"), t("settings.status_missing")
         spatial_card = SettingCard(
             FluentIcon.SPEAKERS,
             t("settings.spatial_engines"),
@@ -257,17 +257,36 @@ class SettingsPage(QWidget):
         group.addSettingCard(about)
         return group
 
+    def _show_nvenc(self, result: object) -> None:
+        nvenc = result is True
+        self._nvenc_card.setContent(
+            t("settings.encoders_nvenc_available")
+            if nvenc
+            else t("settings.encoders_software_only")
+        )
+        badge = (
+            InfoBadge.success(t("settings.status_ready"), parent=self._nvenc_card)
+            if nvenc
+            else InfoBadge.warning(t("settings.status_software"), parent=self._nvenc_card)
+        )
+        layout = self._nvenc_card.hBoxLayout
+        if layout.indexOf(self._nvenc_badge) >= 0:
+            layout.replaceWidget(self._nvenc_badge, badge)
+        self._nvenc_badge.deleteLater()
+        self._nvenc_badge = badge
+
     def set_running(self, running: bool) -> None:
         """A run reads the caches; they are not cleared under it."""
-        self.clear_button.setEnabled(not running)
+        self._running = running
+        self.clear_button.setEnabled(not running and not self._cache_cleaner.busy)
 
     @staticmethod
     def _open_path(path: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def _clear_cache(self) -> None:
-        """Empty the rebuildable caches and the scratch of dead processes, never this one's."""
+    @staticmethod
+    def _purge_caches() -> int:
         sweep_scratch()
         freed = 0
         for name in _CLEARABLE:
@@ -280,6 +299,21 @@ class SettingsPage(QWidget):
                     logger.warning("cannot remove %s: %s", entry, error)
                     continue
                 freed += size
+        return freed
+
+    def _clear_cache(self) -> None:
+        """Empty the rebuildable caches and the scratch of dead processes, never this one's."""
+        if self._cache_cleaner.busy:
+            return
+        self.clear_button.setEnabled(False)
+        self._cache_cleaner.run(self._purge_caches, self._on_cache_cleared)
+
+    def _on_cache_cleared(self, result: object) -> None:
+        self.clear_button.setEnabled(not self._running)
+        if isinstance(result, Exception):
+            logger.warning("cache clear failed: %s", result)
+            return
+        freed = int(result)  # type: ignore[arg-type]
         InfoBar.success(
             t("settings.clear_cache"),
             t("settings.cache_cleared", size=f"{freed / 2**20:.1f} MB"),

@@ -16,7 +16,12 @@ import soundfile as sf
 from soundweaver.core import audio, ffmpeg
 from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.codecs import av3a
+from soundweaver.core.codecs.mpegh import cicp_layout
+from soundweaver.core.paths import atomic_output
+from soundweaver.core.planning import dir_problem
 from soundweaver.core.playback_buffer import PlaybackBuffer
+from soundweaver.core.speakers import BY_NAME
+from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers
 
 
 class PlaybackBufferTests(unittest.TestCase):
@@ -146,6 +151,48 @@ class ProbeCacheTests(unittest.TestCase):
             self.assertEqual((first.sample_rate, first.channels), (second.sample_rate, second.channels))
             self.assertEqual(rate, first.sample_rate)
         ffmpeg._probe_json.cache_clear()
+
+
+class MonitorSpeakerTests(unittest.TestCase):
+    def test_meter_indices_follow_pcm_order_in_both_projections(self) -> None:
+        surround = BY_NAME["5.1"]
+        room = {speaker.name: speaker.channel for speaker in room_speakers(surround)}
+        self.assertEqual(room, {name: surround.index[name] for name in surround.positions})
+        self.assertEqual(room["Ls"], 4)  # LFE occupies index 3 without a room marker
+
+        layout = cicp_layout(13)
+        dome = {speaker.name: speaker.channel for speaker in spherical_speakers(layout)}
+        self.assertEqual(dome, {
+            speaker.name: i for i, speaker in enumerate(layout.speakers) if not speaker.is_lfe
+        })
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_existing_file_ancestor_blocks_directory_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "file"
+            file.touch()
+            self.assertIsNotNone(dir_problem(file / "child" / "output"))
+            self.assertIsNone(dir_problem(Path(tmp) / "new" / "output"))
+
+    def test_atomic_output_keeps_independent_temporary_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "output.wav"
+            target.write_bytes(b"original")
+            neighbor = target.with_name(".output.partial.wav")
+            neighbor.write_bytes(b"source")
+            with atomic_output(target) as first:
+                self.assertEqual(first.suffix, target.suffix)
+                first.write_bytes(b"complete")
+                with self.assertRaises(ValueError), atomic_output(target) as second:
+                    self.assertNotEqual(first, second)
+                    second.write_bytes(b"aborted")
+                    raise ValueError
+                self.assertFalse(second.exists())
+                self.assertEqual(first.read_bytes(), b"complete")
+                self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(target.read_bytes(), b"complete")
+            self.assertEqual(neighbor.read_bytes(), b"source")
 
 
 if __name__ == "__main__":

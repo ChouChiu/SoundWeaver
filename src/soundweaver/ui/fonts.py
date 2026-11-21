@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 from functools import cache
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QFont, QFontDatabase, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -68,6 +69,44 @@ def font_names() -> dict[str, frozenset[str]]:
     }
 
 
+class _FontCatalog(QObject):
+    """Loads `font_names()` on a background thread and delivers it on the GUI thread."""
+
+    loaded = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._names: dict[str, frozenset[str]] | None = None
+        self._warming = False
+
+    def cached(self) -> dict[str, frozenset[str]] | None:
+        return self._names
+
+    def warm_async(self) -> None:
+        with self._lock:
+            if self._names is not None or self._warming:
+                return
+            self._warming = True
+
+        def _work() -> None:
+            names = font_names()
+            with self._lock:
+                self._names = names
+                self._warming = False
+            self.loaded.emit(names)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+
+catalog = _FontCatalog()
+
+
+def warm_async() -> None:
+    """Idempotently warm the font catalogue off the GUI thread."""
+    catalog.warm_async()
+
+
 class _FontMenu(ComboBoxMenu):
     """The drop-down, built in linear time.
 
@@ -120,32 +159,13 @@ class FontList(QWidget):
             " background: rgba(255, 255, 255, 0.03); }",
         )
         self.list.setToolTip(t("fonts.fallback_tip"))
-        # type to filter: there can be hundreds of families
-        names = font_names()
-        # any name of a family finds it, in any case: 苹方, pingfang, PingFang SC
-        self._lookup = {
-            alias.casefold(): name for name, aliases in names.items() for alias in aliases
-        }
-        # a shown name always means itself, whichever family also lists it as an alias
-        self._lookup.update({name.casefold(): name for name in names})
+        self._lookup: dict[str, str] = {}
         self.pick = _FontPicker()
         self.pick.setPlaceholderText(t("fonts.placeholder"))
-        self.pick.addItems(list(names))
         self.pick.setMaxVisibleItems(12)
-        model = QStandardItemModel(self.pick)
-        for name, aliases in names.items():
-            item = QStandardItem(name)
-            item.setData(" / ".join(sorted(aliases)), _SEARCH_ROLE)
-            model.appendRow(item)
-        completer = QCompleter(model, self.pick)
-        completer.setCompletionRole(_SEARCH_ROLE)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setMaxVisibleItems(12)
-        self.pick.setCompleter(completer)
-        self.pick.setText(self._resolve(QFont().defaultFamily()) or "")
         self.pick.submitted.connect(self._add)
         add = PushButton(fluent.icon("list-add"), t("action.add"))
+        widgets.focus_ring(add)
         add.clicked.connect(self._add)
         buttons = QVBoxLayout()
         buttons.setSpacing(8)
@@ -159,10 +179,11 @@ class FontList(QWidget):
             ("go-down", t("action.move_down"), 1),
         ):
             button = ToolButton(fluent.icon(icon))
-            button.setToolTip(tip)
+            widgets.name_control(button, tip)
             button.clicked.connect(lambda _=False, step=step: self._move(step))
             moves.addWidget(button)
         remove = PushButton(fluent.icon("list-remove"), t("action.remove"))
+        widgets.focus_ring(remove)
         remove.clicked.connect(self._remove)
         moves.addWidget(remove)
         moves.addStretch(1)
@@ -176,6 +197,35 @@ class FontList(QWidget):
         layout.addWidget(self.list, 1)
         layout.addLayout(buttons, 1)
 
+        if (cached := catalog.cached()) is not None:
+            self._apply_names(cached)
+        else:
+            catalog.loaded.connect(self._apply_names)
+            warm_async()
+
+    def _apply_names(self, names: dict[str, frozenset[str]]) -> None:
+        # any name of a family finds it, in any case: 苹方, pingfang, PingFang SC
+        self._lookup = {
+            alias.casefold(): name for name, aliases in names.items() for alias in aliases
+        }
+        # a shown name always means itself, whichever family also lists it as an alias
+        self._lookup.update({name.casefold(): name for name in names})
+        self.pick.clear()
+        self.pick.addItems(list(names))
+        model = QStandardItemModel(self.pick)
+        for name, aliases in names.items():
+            item = QStandardItem(name)
+            item.setData(" / ".join(sorted(aliases)), _SEARCH_ROLE)
+            model.appendRow(item)
+        completer = QCompleter(model, self.pick)
+        completer.setCompletionRole(_SEARCH_ROLE)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setMaxVisibleItems(12)
+        self.pick.setCompleter(completer)
+        if not self.pick.currentText():
+            self.pick.setText(self._resolve(QFont().defaultFamily()) or "")
+
     def families(self) -> list[str]:
         return [self.list.item(i).text() for i in range(self.list.count())]
 
@@ -185,6 +235,7 @@ class FontList(QWidget):
             item = QListWidgetItem(family)
             item.setFont(QFont(family))
             self.list.addItem(item)
+        self.empty.setVisible(self.list.count() == 0)
 
     def _resolve(self, typed: str) -> str | None:
         return self._lookup.get(typed.strip().casefold())
@@ -210,3 +261,4 @@ class FontList(QWidget):
         row = self.list.currentRow()
         if row >= 0:
             self.list.takeItem(row)
+        self.empty.setVisible(self.list.count() == 0)

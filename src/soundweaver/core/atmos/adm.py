@@ -26,7 +26,6 @@ identifies the LFE as a DirectSpeakers channel.
 from __future__ import annotations
 
 import math
-import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +33,6 @@ from pathlib import Path
 import numpy as np
 
 from soundweaver.core.adm_bwf import (
-    BIT_DEPTH,
     # The Atmos decoder writes its blocks through these; re-exported for it.
     INTERPOLATION,
     TICKS_PER_SECOND,
@@ -316,110 +314,44 @@ class AdmFile(AdmBwf):
         return {i: pack for _, pack, _, tracks in self._elements() for i in tracks}
 
     def _chna(self) -> bytes:
-        packs = self._packs()
-        out = bytearray(struct.pack("<HH", self.channels, self.channels))
-        for index in range(self.channels):
-            ids = self._track_ids(index)
-            out += struct.pack("<H", index + 1)
-            out += ids["uid"].encode().ljust(12, b"\0")
-            out += ids["track"].encode().ljust(14, b"\0")
-            out += packs[index].encode().ljust(11, b"\0")
-            out += b"\0"
-        return bytes(out)
+        return self.build_chna(self.channels, self._track_ids, self._packs())
+
+    def _populate_channel(
+        self,
+        channel: ET.Element,
+        _index: int,
+        track: object,
+        ids: dict[str, str],
+        duration: float,
+    ) -> None:
+        if track.channel is not None:
+            self._bed_block(channel, ids, track.channel)
+            return
+        if track.pinned is not None:
+            keys = [(0.0, 0.0, *track.pinned, True)]
+            sizes = []
+        else:
+            keys = self.keys.get(track.source, [(0.0, 0.0, 0.5, 0.5, 0.0, True)])
+            sizes = self.size_keys.get(track.source, [])
+        self._object_blocks(channel, ids, _object_events(keys, sizes, duration), duration)
 
     def _axml(self) -> bytes:
-        duration = self.length / self.sample_rate
-        elements = self._elements()
-        packs = self._packs()
-
-        root = ET.Element(
-            "ebuCoreMain",
-            {"xmlns": "urn:ebu:metadata-schema:ebuCore_2016", "version": "1.7"},
+        return self.build_axml(
+            sample_rate=self.sample_rate,
+            length=self.length,
+            programme_name="Atmos_Master",
+            content_name="Atmos_Master_Content",
+            elements=self._elements(),
+            packs=self._packs(),
+            tracks=self.tracks,
+            track_ids=self._track_ids,
+            object_name=self._object_name,
+            channel_type=lambda index, _track: DIRECT_SPEAKERS if index < len(self.bed) else OBJECTS,
+            populate_channel=self._populate_channel,
+            itu_version=self.general_adm,
+            include_dialogue=True,
+            stream_pack_ref=not self.general_adm,
         )
-        fmt = ET.SubElement(ET.SubElement(root, "coreMetadata"), "format")
-        adm = ET.SubElement(fmt, "audioFormatExtended")
-        if self.general_adm:
-            adm.set("version", "ITU-R_BS.2076-1")
-        programme = ET.SubElement(adm, "audioProgramme", {
-            "audioProgrammeID": "APR_1001", "audioProgrammeName": "Atmos_Master",
-            "start": timecode(0), "end": timecode(duration),
-        })  # fmt: skip
-        ET.SubElement(programme, "audioContentIDRef").text = "ACO_1001"
-        content = ET.SubElement(adm, "audioContent", {
-            "audioContentID": "ACO_1001", "audioContentName": "Atmos_Master_Content",
-        })  # fmt: skip
-        for object_id, *_ in elements:
-            ET.SubElement(content, "audioObjectIDRef").text = object_id
-        # present only for the schema (table 2-26): the values are fixed, not a description
-        ET.SubElement(content, "dialogue", {"mixedContentKind": "0"}).text = "2"
-
-        for object_id, pack, (_, kind), tracks in elements:
-            obj = ET.SubElement(adm, "audioObject", {
-                "audioObjectID": object_id, "audioObjectName": self._object_name(kind, tracks),
-                "start": timecode(0), "duration": timecode(duration),
-            })  # fmt: skip
-            ET.SubElement(obj, "audioPackFormatIDRef").text = pack
-            for index in tracks:
-                ET.SubElement(obj, "audioTrackUIDRef").text = self._track_ids(index)["uid"]
-
-        for _, pack, (code, kind), tracks in elements:
-            element = ET.SubElement(adm, "audioPackFormat", {
-                "audioPackFormatID": pack, "audioPackFormatName": self._object_name(kind, tracks),
-                "typeLabel": code, "typeDefinition": kind,
-            })  # fmt: skip
-            for index in tracks:
-                ET.SubElement(element, "audioChannelFormatIDRef").text = self._track_ids(index)[
-                    "channel"
-                ]
-
-        for index, track in enumerate(self.tracks):
-            ids = self._track_ids(index)
-            code, kind = DIRECT_SPEAKERS if index < len(self.bed) else OBJECTS
-            channel = ET.SubElement(adm, "audioChannelFormat", {
-                "audioChannelFormatID": ids["channel"], "audioChannelFormatName": track.name,
-                "typeLabel": code, "typeDefinition": kind,
-            })  # fmt: skip
-            if track.channel is not None:
-                self._bed_block(channel, ids, track.channel)
-            else:
-                if track.pinned is not None:
-                    keys = [(0.0, 0.0, *track.pinned, True)]
-                    sizes = []
-                else:
-                    keys = self.keys.get(track.source, [(0.0, 0.0, 0.5, 0.5, 0.0, True)])
-                    sizes = self.size_keys.get(track.source, [])
-                self._object_blocks(channel, ids, _object_events(keys, sizes, duration), duration)
-
-        for index, track in enumerate(self.tracks):
-            ids = self._track_ids(index)
-            stream = ET.SubElement(adm, "audioStreamFormat", {
-                "audioStreamFormatID": ids["stream"], "audioStreamFormatName": f"PCM_{track.name}",
-                "formatLabel": "0001", "formatDefinition": "PCM",
-            })  # fmt: skip
-            ET.SubElement(stream, "audioChannelFormatIDRef").text = ids["channel"]
-            # The Dolby profile requires both references on the stream (2.3).
-            if not self.general_adm:
-                ET.SubElement(stream, "audioPackFormatIDRef").text = packs[index]
-            ET.SubElement(stream, "audioTrackFormatIDRef").text = ids["track"]
-
-        for index, track in enumerate(self.tracks):
-            ids = self._track_ids(index)
-            element = ET.SubElement(adm, "audioTrackFormat", {
-                "audioTrackFormatID": ids["track"], "audioTrackFormatName": f"PCM_{track.name}",
-                "formatLabel": "0001", "formatDefinition": "PCM",
-            })  # fmt: skip
-            ET.SubElement(element, "audioStreamFormatIDRef").text = ids["stream"]
-
-        for index in range(self.channels):
-            ids = self._track_ids(index)
-            uid = ET.SubElement(adm, "audioTrackUID", {
-                "UID": ids["uid"], "sampleRate": str(self.sample_rate), "bitDepth": str(BIT_DEPTH),
-            })  # fmt: skip
-            ET.SubElement(uid, "audioTrackFormatIDRef").text = ids["track"]
-            ET.SubElement(uid, "audioPackFormatIDRef").text = packs[index]
-
-        ET.indent(root)
-        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
     def _object_name(self, kind: str, tracks: tuple[int, ...]) -> str:
         if kind == "DirectSpeakers":

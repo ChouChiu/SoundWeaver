@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import multiprocessing
 import sys
-import threading
 from pathlib import Path
 
 # Required for PyInstaller frozen executables on Windows:
@@ -42,9 +41,9 @@ def main() -> int:
     # Warm the font catalogue while the rest of startup runs: the first font list
     # otherwise runs `fc-list` on the GUI thread and delays first paint. QFontDatabase
     # needs the application object, so this waits for it; Qt 6 reads are thread-safe.
-    from soundweaver.ui.fonts import font_names
+    from soundweaver.ui.fonts import warm_async
 
-    threading.Thread(target=font_names, daemon=True).start()
+    warm_async()
 
     # Initialize localization
     settings = QSettings()

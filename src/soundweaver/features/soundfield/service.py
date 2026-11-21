@@ -16,6 +16,7 @@ the same gate.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import tempfile
 from collections.abc import Callable
@@ -118,9 +119,10 @@ def render_soundfield_videos(
     with tempfile.TemporaryDirectory(dir=work_root()) as work:
         on_status(t("step.parse_atmos_objects"))
         if is_adm_bwf(audio):
-            trace = PreparedADM(audio).build_trace(
-                layout, token=token, on_progress=lambda f: on_fraction(f * TRACE_SHARE)
-            )
+            with contextlib.closing(PreparedADM(audio)) as adm:
+                trace = adm.build_trace(
+                    layout, token=token, on_progress=lambda f: on_fraction(f * TRACE_SHARE)
+                )
         elif is_mpegh_file(audio):
             trace = trace_mpegh(audio, token, lambda f: on_fraction(f * TRACE_SHARE), layout)
         else:

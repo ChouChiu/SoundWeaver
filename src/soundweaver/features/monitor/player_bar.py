@@ -18,8 +18,8 @@ from qfluentwidgets import (
 
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.i18n import t
-from soundweaver.core.playback import PlaybackEngine
 from soundweaver.core.sources import sidecar_cover
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.ui import fluent, widgets
 
 
