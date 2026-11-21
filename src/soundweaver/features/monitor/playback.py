@@ -32,6 +32,7 @@ __all__ = ["SILENCE_DB", "ObjectSnapshot", "PlaybackEngine", "fold_matrix"]
 
 logger = logging.getLogger(__name__)
 
+
 @dataclass(frozen=True, slots=True)
 class _LoadRequest:
     path: Path
@@ -103,6 +104,7 @@ class PlaybackEngine(QObject):
         self._soloed_ch: set[int] = set()
         self._muted_obj: set[int] = set()
         self._soloed_obj: set[int] = set()
+        self._cached_mask: tuple[int, np.ndarray] | None = None
         self._last_ch_dbs: list[float] = []
         self._last_objs: list[ObjectSnapshot] = []
         self._request: _LoadRequest | None = None
@@ -195,6 +197,7 @@ class PlaybackEngine(QObject):
             self._fold = fold_matrix(self._active_channels)
             self._muted_ch.clear()
             self._soloed_ch.clear()
+            self._cached_mask = None
         if self._reload_pending():
             return
         source = self._source
@@ -212,6 +215,7 @@ class PlaybackEngine(QObject):
                 self._fold = fold_matrix(self._active_channels)
             self._muted_ch.clear()
             self._soloed_ch.clear()
+            self._cached_mask = None
         if self._reload_pending():
             return
         if self._path is not None and self.info is not None and self.info.is_mpegh:
@@ -220,6 +224,8 @@ class PlaybackEngine(QObject):
     def _toggle_set(self, target: set[int], idx: int) -> None:
         with self._lock:
             target.symmetric_difference_update((idx,))
+            if target is self._muted_ch or target is self._soloed_ch:
+                self._cached_mask = None
 
     def toggle_channel_mute(self, idx: int) -> None:
         self._toggle_set(self._muted_ch, idx)
@@ -239,6 +245,7 @@ class PlaybackEngine(QObject):
             self._soloed_ch.clear()
             self._muted_obj.clear()
             self._soloed_obj.clear()
+            self._cached_mask = None
 
     def channel_ms(self) -> tuple[set[int], set[int]]:
         with self._lock:
@@ -304,37 +311,36 @@ class PlaybackEngine(QObject):
 
     @Slot(object)
     def _accept_source(self, request: _LoadRequest) -> None:
-        if request is not self._request:
-            return
-        with self._lock:
-            source, self._pending_source = self._pending_source, None
-            if source is None:
-                return
-            previous, self._source = self._source, source
-            self._request = None
-            self._active_channels = self._layout.channels if source.adm else source.channels
-            self._fold = fold_matrix(self._active_channels)
-            if source.adm is not None:
-                self._sample_rate, self._total_frames = source.adm.sample_rate, source.adm.frame_count
-            elif source.buffer is not None:
-                self._sample_rate = source.buffer.sample_rate
-                frames, eof, _ = source.buffer.state()
-                estimate = round(source.info.duration * self._sample_rate)
-                self._total_frames = frames if eof else max(estimate, frames)
-            elif source.audio is not None:
-                self._sample_rate, self._total_frames = source.audio.sample_rate, source.audio.frames
-            else:
-                self._sample_rate, self._total_frames = 48000, 0
-            self._cursor = min(self._total_frames, max(0, int(request.start_at * self._sample_rate)))
-            self._waiting_for_pcm = False
-            self.clear_ms()
-            self._last_ch_dbs, self._last_objs = [], []
-        self._close_async(previous)
-        self._set_buffering(False)
-        self.track_loaded.emit(request.path, source.info)
-        self.position_changed.emit(self.position)
-        if request.auto_play and source is self._source and self._request is None:
-            self._start_sink()
+        if request is self._request:
+            with self._lock:
+                source, self._pending_source = self._pending_source, None
+                if source is None:
+                    return
+                previous, self._source = self._source, source
+                self._request = None
+                self._active_channels = self._layout.channels if source.adm else source.channels
+                self._fold = fold_matrix(self._active_channels)
+                if source.adm is not None:
+                    self._sample_rate, self._total_frames = source.adm.sample_rate, source.adm.frame_count
+                elif source.buffer is not None:
+                    self._sample_rate = source.buffer.sample_rate
+                    frames, eof, _ = source.buffer.state()
+                    estimate = round(source.info.duration * self._sample_rate)
+                    self._total_frames = frames if eof else max(estimate, frames)
+                elif source.audio is not None:
+                    self._sample_rate, self._total_frames = source.audio.sample_rate, source.audio.frames
+                else:
+                    self._sample_rate, self._total_frames = 48000, 0
+                self._cursor = min(self._total_frames, max(0, int(request.start_at * self._sample_rate)))
+                self._waiting_for_pcm = False
+                self.clear_ms()
+                self._last_ch_dbs, self._last_objs = [], []
+            self._close_async(previous)
+            self._set_buffering(False)
+            self.track_loaded.emit(request.path, source.info)
+            self.position_changed.emit(self.position)
+            if request.auto_play and source is self._source and self._request is None:
+                self._start_sink()
 
     def _cancel_load(self) -> None:
         with self._lock:
@@ -475,7 +481,10 @@ class PlaybackEngine(QObject):
                 return np.empty((0, 2), dtype=np.float32)
             block, streamed_stereo, objects = self._read_block(source, start, avail)
             self._last_objs = objects
-            mask = channel_mask(block.shape[1], self._muted_ch, self._soloed_ch)
+            nch = block.shape[1]
+            if self._cached_mask is None or self._cached_mask[0] != nch:
+                self._cached_mask = (nch, channel_mask(nch, self._muted_ch, self._soloed_ch))
+            mask = self._cached_mask[1]
             masked = block * mask
             self._last_ch_dbs = peaks_dbfs(masked)
 

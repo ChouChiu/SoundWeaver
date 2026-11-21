@@ -29,12 +29,12 @@ from qfluentwidgets import (
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.codecs import mpegh
 from soundweaver.core.i18n import t
-from soundweaver.core.playback import PlaybackEngine
 from soundweaver.core.playback_mix import SILENCE_DB, ObjectSnapshot
 from soundweaver.core.sources import AUDIO_SUFFIXES, is_audio
 from soundweaver.core.speakers import LAYOUTS, atmos_layout
 from soundweaver.core.ttml import parse_ttml_lines
 from soundweaver.features.monitor.meters import MeterRow, object_color
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist import PlaylistView
 from soundweaver.features.monitor.room_canvas import Room3DCanvas
 from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers

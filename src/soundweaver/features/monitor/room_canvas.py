@@ -148,17 +148,29 @@ class Room3DCanvas(QWidget):
         studio = room_mode and not logic
         person = studio and self._style == "person"
 
-        if room_mode:
-            p.fillRect(0, 0, w, h, QColor("#161e29" if logic else "#1a191d"))
-        else:
-            bg = QRadialGradient(w * 0.5, h * 0.45, max(w, h) * 0.75)
-            bg.setColorAt(0.0, QColor(24, 34, 48))
-            bg.setColorAt(1.0, QColor(12, 17, 25))
-            p.fillRect(0, 0, w, h, bg)
-
+        self._paint_background(p, w, h, room_mode, logic)
         cx, cy = w * 0.5, h * 0.52
         scale = min(w, h) * 0.29
+        self._paint_room_faces(p, cx, cy, scale, room_mode, logic, studio)
+        if self._style != "room" or self._mode == "spherical":
+            self._paint_head(p, cx, cy, scale, person)
+        self._paint_speakers(p, cx, cy, scale, person)
+        self._paint_objects(p, cx, cy, scale, room_mode, logic, studio, person)
+        if w > 180 and h > 180:
+            self._paint_radar(p, w, h, logic, studio)
 
+    def _paint_background(self, p: QPainter, w: int, h: int, room_mode: bool, logic: bool) -> None:
+        if room_mode:
+            p.fillRect(0, 0, w, h, QColor("#161e29" if logic else "#1a191d"))
+            return
+        bg = QRadialGradient(w * 0.5, h * 0.45, max(w, h) * 0.75)
+        bg.setColorAt(0.0, QColor(24, 34, 48))
+        bg.setColorAt(1.0, QColor(12, 17, 25))
+        p.fillRect(0, 0, w, h, bg)
+
+    def _paint_room_faces(
+        self, p: QPainter, cx: float, cy: float, scale: float, room_mode: bool, logic: bool, studio: bool
+    ) -> None:
         corners = [
             (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
             (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1),
@@ -232,28 +244,27 @@ class Room3DCanvas(QWidget):
                 continue
             p.drawLine(QPointF(proj[a][0], proj[a][1]), QPointF(proj[b][0], proj[b][1]))
 
-        # Listener head
-        if self._style != "room" or self._mode == "spherical":
-            sx, sy, _ = self._project(0.5, 0.5, 0.05, cx, cy, scale)
-            ear = STUDIO_EAR_HEIGHT if person else 0.19
-            hx, hy, _ = self._project(0.5, 0.5, ear, cx, cy, scale)
-            nx, ny, _ = self._project(0.5, 0.44, ear - 0.01, cx, cy, scale)
-            if person:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#92969d"))
-                p.drawEllipse(QPointF(sx, sy), scale * 0.08, scale * 0.04)
-                neck = QRectF(hx - scale * 0.02, min(hy, sy), scale * 0.04, abs(sy - hy))
-                p.drawRoundedRect(neck, 3, 3)
-                p.setBrush(QColor("#acb0b7"))
-                p.drawEllipse(QPointF(hx, hy), scale * 0.049, scale * 0.064)
-            else:
-                p.setBrush(QColor(92, 122, 153, 210))
-                p.drawEllipse(QPointF(sx, sy), 14, 7)
-                p.drawEllipse(QPointF(hx, hy), 9, 9)
-                p.setBrush(QColor(126, 172, 220, 230))
-                p.drawEllipse(QPointF(nx, ny), 3.2, 3.2)
+    def _paint_head(self, p: QPainter, cx: float, cy: float, scale: float, person: bool) -> None:
+        sx, sy, _ = self._project(0.5, 0.5, 0.05, cx, cy, scale)
+        ear = STUDIO_EAR_HEIGHT if person else 0.19
+        hx, hy, _ = self._project(0.5, 0.5, ear, cx, cy, scale)
+        nx, ny, _ = self._project(0.5, 0.44, ear - 0.01, cx, cy, scale)
+        if person:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#92969d"))
+            p.drawEllipse(QPointF(sx, sy), scale * 0.08, scale * 0.04)
+            neck = QRectF(hx - scale * 0.02, min(hy, sy), scale * 0.04, abs(sy - hy))
+            p.drawRoundedRect(neck, 3, 3)
+            p.setBrush(QColor("#acb0b7"))
+            p.drawEllipse(QPointF(hx, hy), scale * 0.049, scale * 0.064)
+        else:
+            p.setBrush(QColor(92, 122, 153, 210))
+            p.drawEllipse(QPointF(sx, sy), 14, 7)
+            p.drawEllipse(QPointF(hx, hy), 9, 9)
+            p.setBrush(QColor(126, 172, 220, 230))
+            p.drawEllipse(QPointF(nx, ny), 3.2, 3.2)
 
-        # Speakers
+    def _paint_speakers(self, p: QPainter, cx: float, cy: float, scale: float, person: bool) -> None:
         spk_items: list[tuple[float, str, float, float, float]] = []
         spherical = self._mode == "spherical"
         if spherical or self._show_speakers:
@@ -286,7 +297,17 @@ class Room3DCanvas(QWidget):
             p.setFont(QFont("sans-serif", 7))
             p.drawText(QPointF(px + 8, py + 3), name)
 
-        # Objects
+    def _paint_objects(
+        self,
+        p: QPainter,
+        cx: float,
+        cy: float,
+        scale: float,
+        room_mode: bool,
+        logic: bool,
+        studio: bool,
+        person: bool,
+    ) -> None:
         draw_objs = []
         for o in self._objs:
             selected = o.index == self._selected_object
@@ -360,23 +381,23 @@ class Room3DCanvas(QWidget):
                     p.strokePath(path, QPen(QColor(0, 0, 0, 210), 2.8))
                     p.fillPath(path, QColor(255, 255, 255))
 
-        if w > 180 and h > 180:
-            rs = 88
-            rx0, ry0 = w - rs - 14, h - rs - 14
-            p.setBrush(QColor(12, 18, 28, 200))
-            p.setPen(QPen(QColor(100, 155, 210, 130), 1.0))
-            p.drawRoundedRect(rx0, ry0, rs, rs, 8, 8)
-            p.setPen(QPen(QColor(100, 155, 210, 60), 1.0))
-            p.drawLine(rx0 + rs // 2, ry0 + 6, rx0 + rs // 2, ry0 + rs - 6)
-            p.drawLine(rx0 + 6, ry0 + rs // 2, rx0 + rs - 6, ry0 + rs // 2)
-            p.setPen(Qt.PenStyle.NoPen)
-            for o in self._objs:
-                if o.active:
-                    color = QColor(LOGIC_RIM_COLOR) if logic else object_color(o.index)
-                    if studio:
-                        color = (
-                            studio_object_color(o.level_db) if o.level_db >= STUDIO_SIGNAL_FLOOR_DB
-                            else QColor(137, 147, 157, 69)
-                        )
-                    p.setBrush(color)
-                    p.drawEllipse(QPointF(rx0 + 8 + o.x * (rs - 16), ry0 + 8 + o.y * (rs - 16)), 3.5, 3.5)
+    def _paint_radar(self, p: QPainter, w: int, h: int, logic: bool, studio: bool) -> None:
+        rs = 88
+        rx0, ry0 = w - rs - 14, h - rs - 14
+        p.setBrush(QColor(12, 18, 28, 200))
+        p.setPen(QPen(QColor(100, 155, 210, 130), 1.0))
+        p.drawRoundedRect(rx0, ry0, rs, rs, 8, 8)
+        p.setPen(QPen(QColor(100, 155, 210, 60), 1.0))
+        p.drawLine(rx0 + rs // 2, ry0 + 6, rx0 + rs // 2, ry0 + rs - 6)
+        p.drawLine(rx0 + 6, ry0 + rs // 2, rx0 + rs - 6, ry0 + rs // 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        for o in self._objs:
+            if o.active:
+                color = QColor(LOGIC_RIM_COLOR) if logic else object_color(o.index)
+                if studio:
+                    color = (
+                        studio_object_color(o.level_db) if o.level_db >= STUDIO_SIGNAL_FLOOR_DB
+                        else QColor(137, 147, 157, 69)
+                    )
+                p.setBrush(color)
+                p.drawEllipse(QPointF(rx0 + 8 + o.x * (rs - 16), ry0 + 8 + o.y * (rs - 16)), 3.5, 3.5)

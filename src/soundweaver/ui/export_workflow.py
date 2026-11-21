@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
+
+from PySide6.QtWidgets import QWidget
 
 from soundweaver.core.i18n import t
 from soundweaver.core.planning import (
+    BatchPlan,
     ExportPlan,
     OutputPlanner,
+    build_batch_plan,
     build_context,
     dir_problem,
     output_problems,
 )
 from soundweaver.core.project import PlanContext, Project
-from soundweaver.features.batch.planner import BatchPlan, build_batch_plan
+from soundweaver.ui import fluent
 
 
 class ExportOutput(OutputPlanner, Protocol):
@@ -123,4 +128,44 @@ def plan_single(ctx: PlanContext, panels: Sequence[OutputPlanner]) -> ExportPlan
         steps=[step for panel in panels for step in panel.plan(ctx)],
         inputs=set(ctx.project.inputs()),
         output_dirs=[out],
+    )
+
+
+def confirm_batch(parent: QWidget, tracks: Sequence[Project], plan: BatchPlan) -> bool:
+    """Confirm running a batch when some tracks or outputs were skipped."""
+    left = len(tracks) - plan.tracks
+    if not left and not plan.skipped:
+        return True
+    lines = [t("batch.confirm_summary", tracks=plan.tracks, steps=len(plan.steps))]
+    if left:
+        lines.append(t("batch.confirm_skipped_tracks", count=left))
+    if plan.skipped:
+        lines.append(t("batch.confirm_skipped_outputs", count=len(plan.skipped)))
+    details = [
+        t("common.labeled", label=f"{index:02d} {track.audio.name}", text=text)
+        for index, (track, (text, problem)) in enumerate(
+            zip(tracks, plan.status, strict=True), 1
+        )
+        if problem
+    ]
+    return fluent.ask(
+        parent,
+        t("batch.confirm_title"),
+        "\n".join(lines),
+        "\n".join(details + plan.skipped),
+        t("action.continue"),
+    )
+
+
+def confirm_overwrite(parent: QWidget, targets: Sequence[Path]) -> bool:
+    """Confirm overwriting any target files that already exist on disk."""
+    existing = [target for target in targets if target.exists()]
+    if not existing:
+        return True
+    return fluent.ask(
+        parent,
+        t("status.confirm_overwrite_title"),
+        t("status.confirm_overwrite_body", count=len(existing)),
+        "\n".join(p.name for p in existing),
+        t("action.overwrite"),
     )

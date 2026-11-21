@@ -6,7 +6,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QVBoxLayout
 from qfluentwidgets import (
     CaptionLabel,
@@ -14,15 +14,15 @@ from qfluentwidgets import (
     ProgressBar,
 )
 
-from soundweaver.core.cancel import CancellationToken, ProcessingCancelled
 from soundweaver.core.ffmpeg import MAX_FRAME_SIDE, frame_problem
 from soundweaver.core.i18n import t
 from soundweaver.core.paths import work_root
 from soundweaver.core.project import ORIGINAL, PlanContext, Project
 from soundweaver.core.renderer import renderer_problem
 from soundweaver.core.stems import stem_label
-from soundweaver.core.task import Progress, Step
+from soundweaver.core.task import Step
 from soundweaver.core.ttml import without_number
+from soundweaver.features.player.preview import PreviewJob
 from soundweaver.features.player.service import (
     DEFAULT_QUALITY,
     PlayerSpec,
@@ -52,32 +52,6 @@ def _split_artists(text: str) -> tuple[str, ...]:
 QUALITY_RANGE = {"libx264": (0, 51), "h264_nvenc": (1, 51), "hevc_nvenc": (1, 51), "vp9": (0, 63)}
 
 
-class PreviewJob(QThread):
-    """Renders a few seconds of the player video off the UI thread."""
-
-    progress = Signal(int, str)
-    # the preview file, or None with the error (empty when cancelled)
-    done = Signal(object, str)
-
-    def __init__(self, render, target: Path, parent=None) -> None:
-        super().__init__(parent)
-        self._render = render
-        self.target = target
-        self.token = CancellationToken()
-
-    def run(self) -> None:
-        progress = Progress(self.progress.emit, t("step.frame_render"))
-        try:
-            self._render(self.target, self.token, progress.fraction, progress.status)
-        except ProcessingCancelled:
-            self.done.emit(None, "")
-            return
-        except Exception as error:
-            self.done.emit(None, str(error) or type(error).__name__)
-            return
-        self.done.emit(self.target, "")
-
-
 class PlayerPanel(FeaturePanel):
     title_key = "player.title"
     description_key = "player.description"
@@ -89,8 +63,48 @@ class PlayerPanel(FeaturePanel):
     def __init__(self, settings: QSettings, parent=None) -> None:
         super().__init__(settings, parent)
         d = PlayerSpec()
+        self.fonts = FontList()
+        self._project: Project | None = None
+        self._job: PreviewJob | None = None
+        self._dialog: VideoPreview | None = None
 
-        # ---- frame and encoding
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._build_preview_card())
+        layout.addWidget(self._build_frame_card(settings, d))
+        layout.addWidget(self._build_background_card(d))
+        layout.addWidget(self._build_lyrics_card(d))
+        layout.addWidget(self._build_info_card(d))
+        layout.addWidget(widgets.section(t("section.fonts_fallback"), self.fonts))
+        layout.addStretch(1)
+        self._sync_enabled()
+
+    def _build_preview_card(self):
+        # not part of the output: saved, but no reason to re-plan the run
+        self.preview_start = self.seconds(
+            "pl_preview_start", 30.0, 0.0, 3600.0, tip=t("player.preview_start_tip"), replan=False
+        )
+        self.preview_length = self.seconds(
+            "pl_preview_length", 8.0, 1.0, 60.0, tip=t("player.preview_length_tip"), replan=False
+        )
+        self.preview_button = PrimaryPushButton(
+            fluent.icon("media-playback-start"), t("action.render_preview")
+        )
+        self.preview_button.setToolTip(t("player.preview_button_tip"))
+        self.preview_button.clicked.connect(self._preview)
+        self.preview_progress = ProgressBar()
+        self.preview_progress.setFixedWidth(140)
+        self.preview_progress.hide()
+        self.preview_status = CaptionLabel()
+        return widgets.section(
+            t("section.preview"),
+            widgets.hbox(
+                t("label.preview_start"), self.preview_start, 12, t("label.preview_length"), self.preview_length, 12,
+                self.preview_button, self.preview_progress, self.preview_status,
+            ),
+        )  # fmt: skip
+
+    def _build_frame_card(self, settings: QSettings, d: PlayerSpec):
         self.width_spin = self.spin("pl_w", 64, MAX_FRAME_SIDE, d.width, " px", step=2)
         self.height_spin = self.spin("pl_h", 64, MAX_FRAME_SIDE, d.height, " px", step=2)
         self.height_spin.setToolTip(t("player.height_tip"))
@@ -120,7 +134,6 @@ class PlayerPanel(FeaturePanel):
         # the stem to mix in, by kind, so every track of a batch takes the same one
         self._audio_key = ORIGINAL
         self.audio_track = fluent.ComboBox()
-
         self.audio_track.setToolTip(t("player.audio_track_tip"))
         self.audio_track.activated.connect(self._audio_track_picked)
         self.fast_capture = self.check(
@@ -141,8 +154,18 @@ class PlayerPanel(FeaturePanel):
         self.ui_scale = self.spin("pl_ui_scale", 0, 800, d.ui_scale, " %", step=25)
         self.ui_scale.setSpecialValueText(t("option.auto"))
         self.ui_scale.setToolTip(t("player.ui_scale_tip"))
+        return widgets.section(
+            t("section.frame_encoding"),
+            widgets.SettingsGrid([
+                (t("label.size"), widgets.size_row(self.width_spin, self.height_spin), t("label.fps"), self.fps),
+                (t("label.encoder"), self.codec, t("label.quality"), self.quality),
+                (t("label.audio"), widgets.hbox(self.audio_mode, self.audio_track), t("label.ui_scale"), self.ui_scale),
+                (t("label.speed"), widgets.hbox(self.fast_capture, self.supersample), None, None),
+                (t("label.album_mode_label"), self.album_mode, None, None),
+            ]),
+        )  # fmt: skip
 
-        # ---- background
+    def _build_background_card(self, d: PlayerSpec):
         bg_labels = {
             "mesh": t("option.bg.mesh"),
             "isolation": t("option.bg.isolation"),
@@ -167,8 +190,16 @@ class PlayerPanel(FeaturePanel):
             d.beat,
             t("player.beat_tip"),
         )
+        return widgets.section(
+            t("section.background"),
+            widgets.SettingsGrid([
+                (t("label.renderer"), self.background, t("label.color"), self.bg_color),
+                (t("label.flow_speed"), self.flow, t("label.render_scale"), self.render_scale),
+                (t("label.random_seed"), self.seed, None, widgets.hbox(self.beat, self.light_wave)),
+            ]),
+        )  # fmt: skip
 
-        # ---- lyrics
+    def _build_lyrics_card(self, d: PlayerSpec):
         lyric_size_labels = {
             "tiny": t("option.size.tiny"),
             "extra-small": t("option.size.extra_small"),
@@ -203,8 +234,27 @@ class PlayerPanel(FeaturePanel):
         self.lyric_padding = self.spin("pl_lyric_padding", -1, 50, d.lyric_padding, " %")
         self.lyric_padding.setSpecialValueText("AMLL")
         self.lyric_padding.setToolTip(t("player.lyric_padding_tip"))
+        self.instrumental = self.edit(
+            "pl_instrumental",
+            t("player.instrumental_placeholder"),
+            t("player.instrumental_default_text"),
+        )
+        self.instrumental.setToolTip(t("player.instrumental_tip"))
+        return widgets.section(
+            t("section.lyrics"),
+            widgets.SettingsGrid([
+                (t("label.font_size"), self.lyric_size, t("label.font_weight"), self.font_weight),
+                (t("label.letter_spacing"), self.letter_spacing, t("label.word_fade"), self.word_fade),
+                (t("label.right_padding"), self.lyric_padding, None, widgets.hbox(self.balance)),
+                (t("label.instrumental"), self.instrumental, None, None),
+                (t("label.effects"), widgets.hbox(self.blur, self.scale, self.spring), None, None),
+                (t("label.content"), widgets.hbox(self.translation, self.romanization, self.swap, self.bg_vocals,
+                                     self.filter_credits),
+                 None, None),
+            ]),
+        )  # fmt: skip
 
-        # ---- song info and controls
+    def _build_info_card(self, d: PlayerSpec):
         self.title_edit = self.edit("pl_title", t("player.title_placeholder"))
         self.artist_edit = self.edit("pl_artist", t("player.artist_placeholder"))
         self.album_edit = self.edit("pl_album", "")
@@ -228,106 +278,23 @@ class PlayerPanel(FeaturePanel):
             t("player.bottom_buttons_tip"),
         )
         self.remaining = self.check("pl_remaining", t("player.show_remaining"), d.show_remaining)
-        self.instrumental = self.edit(
-            "pl_instrumental",
-            t("player.instrumental_placeholder"),
-            t("player.instrumental_default_text"),
-        )
-        self.instrumental.setToolTip(t("player.instrumental_tip"))
         self.quality_tag = self.edit("pl_quality_tag", t("player.quality_tag_placeholder"))
         self.quality_tag.setMinimumWidth(320)
         self.show_tag = self.check("pl_show_tag", t("player.show_tag"), True)
         self.show_tag.toggled.connect(self._sync_enabled)
-
-        self.fonts = FontList()
-
-        # ---- preview
-        self._project: Project | None = None
-        self._job: PreviewJob | None = None
-        self._dialog: VideoPreview | None = None
-        # not part of the output: saved, but no reason to re-plan the run
-        self.preview_start = self.seconds(
-            "pl_preview_start", 30.0, 0.0, 3600.0, tip=t("player.preview_start_tip"), replan=False
-        )
-        self.preview_length = self.seconds(
-            "pl_preview_length", 8.0, 1.0, 60.0, tip=t("player.preview_length_tip"), replan=False
-        )
-        self.preview_button = PrimaryPushButton(
-            fluent.icon("media-playback-start"), t("action.render_preview")
-        )
-        self.preview_button.setToolTip(t("player.preview_button_tip"))
-        self.preview_button.clicked.connect(self._preview)
-        self.preview_progress = ProgressBar()
-        self.preview_progress.setFixedWidth(140)
-        self.preview_progress.hide()
-        self.preview_status = CaptionLabel()
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(
-            widgets.section(
-                t("section.preview"),
-                widgets.hbox(
-                    t("label.preview_start"), self.preview_start, 12, t("label.preview_length"), self.preview_length, 12,
-                    self.preview_button, self.preview_progress, self.preview_status,
-                ),
-            )
+        return widgets.section(
+            t("section.track_info_controls"),
+            widgets.SettingsGrid([
+                (t("label.track_title"), self.title_edit, None, None),
+                (t("label.artist"), self.artist_edit, None, None),
+                (t("label.album"), self.album_edit, None, None),
+                (t("label.display"), widgets.hbox(self.show_name, self.show_artists, self.show_album, self.remaining),
+                 None, None),
+                (t("label.controls"), self.controls, t("label.volume"), widgets.hbox(self.show_volume, self.volume)),
+                (t("label.tags"), widgets.hbox(self.show_tag, self.quality_tag, stretch=False), None,
+                 widgets.hbox(self.bottom)),
+            ]),
         )  # fmt: skip
-        layout.addWidget(
-            widgets.section(
-                t("section.frame_encoding"),
-                widgets.SettingsGrid([
-                    (t("label.size"), widgets.size_row(self.width_spin, self.height_spin), t("label.fps"), self.fps),
-                    (t("label.encoder"), self.codec, t("label.quality"), self.quality),
-                    (t("label.audio"), widgets.hbox(self.audio_mode, self.audio_track), t("label.ui_scale"), self.ui_scale),
-                    (t("label.speed"), widgets.hbox(self.fast_capture, self.supersample), None, None),
-                    (t("label.album_mode_label"), self.album_mode, None, None),
-                ]),
-            )
-        )  # fmt: skip
-        layout.addWidget(
-            widgets.section(
-                t("section.background"),
-                widgets.SettingsGrid([
-                    (t("label.renderer"), self.background, t("label.color"), self.bg_color),
-                    (t("label.flow_speed"), self.flow, t("label.render_scale"), self.render_scale),
-                    (t("label.random_seed"), self.seed, None, widgets.hbox(self.beat, self.light_wave)),
-                ]),
-            )
-        )  # fmt: skip
-        layout.addWidget(
-            widgets.section(
-                t("section.lyrics"),
-                widgets.SettingsGrid([
-                    (t("label.font_size"), self.lyric_size, t("label.font_weight"), self.font_weight),
-                    (t("label.letter_spacing"), self.letter_spacing, t("label.word_fade"), self.word_fade),
-                    (t("label.right_padding"), self.lyric_padding, None, widgets.hbox(self.balance)),
-                    (t("label.instrumental"), self.instrumental, None, None),
-                    (t("label.effects"), widgets.hbox(self.blur, self.scale, self.spring), None, None),
-                    (t("label.content"), widgets.hbox(self.translation, self.romanization, self.swap, self.bg_vocals,
-                                         self.filter_credits),
-                     None, None),
-                ]),
-            )
-        )  # fmt: skip
-        layout.addWidget(
-            widgets.section(
-                t("section.track_info_controls"),
-                widgets.SettingsGrid([
-                    (t("label.track_title"), self.title_edit, None, None),
-                    (t("label.artist"), self.artist_edit, None, None),
-                    (t("label.album"), self.album_edit, None, None),
-                    (t("label.display"), widgets.hbox(self.show_name, self.show_artists, self.show_album, self.remaining),
-                     None, None),
-                    (t("label.controls"), self.controls, t("label.volume"), widgets.hbox(self.show_volume, self.volume)),
-                    (t("label.tags"), widgets.hbox(self.show_tag, self.quality_tag, stretch=False), None,
-                     widgets.hbox(self.bottom)),
-                ]),
-            )
-        )  # fmt: skip
-        layout.addWidget(widgets.section(t("section.fonts_fallback"), self.fonts))
-        layout.addStretch(1)
-        self._sync_enabled()
 
     def _quality_range(self) -> None:
         # NVENC reads CQ 0 as "automatic", not as the best quality

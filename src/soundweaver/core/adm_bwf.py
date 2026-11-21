@@ -17,7 +17,8 @@ from __future__ import annotations
 import math
 import shutil
 import struct
-from collections.abc import Iterable
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable, Sequence
 from itertools import chain, pairwise
 from pathlib import Path
 
@@ -257,3 +258,118 @@ class AdmBwf:
     def discard(self) -> None:
         self.file.close()
         self._workspace.cleanup()
+
+    @staticmethod
+    def build_chna(
+        n_tracks: int,
+        track_ids: Callable[[int], dict[str, str]],
+        packs: dict[int, str],
+    ) -> bytes:
+        """Pack the 40-byte-per-track `chna` chunk mapping tracks to ADM IDs."""
+        out = bytearray(struct.pack("<HH", n_tracks, n_tracks))
+        for index in range(n_tracks):
+            ids = track_ids(index)
+            out += struct.pack("<H", index + 1)
+            out += ids["uid"].encode().ljust(12, b"\0")
+            out += ids["track"].encode().ljust(14, b"\0")
+            out += packs[index].encode().ljust(11, b"\0")
+            out += b"\0"
+        return bytes(out)
+
+    @staticmethod
+    def build_axml(
+        *,
+        sample_rate: int,
+        length: int,
+        programme_name: str,
+        content_name: str,
+        elements: Sequence[tuple[str, str, tuple[str, str], tuple[int, ...]]],
+        packs: dict[int, str],
+        tracks: Sequence[object],
+        track_ids: Callable[[int], dict[str, str]],
+        object_name: Callable[[str, tuple[int, ...]], str],
+        channel_type: Callable[[int, object], tuple[str, str]],
+        populate_channel: Callable[[ET.Element, int, object, dict[str, str], float], None],
+        itu_version: bool = True,
+        include_dialogue: bool = False,
+        stream_pack_ref: bool = True,
+    ) -> bytes:
+        """Build an EBUCore BS.2076 `axml` document from shared ADM element descriptors."""
+        duration = length / sample_rate
+        root = ET.Element(
+            "ebuCoreMain",
+            {"xmlns": "urn:ebu:metadata-schema:ebuCore_2016", "version": "1.7"},
+        )
+        fmt = ET.SubElement(ET.SubElement(root, "coreMetadata"), "format")
+        adm = ET.SubElement(fmt, "audioFormatExtended")
+        if itu_version:
+            adm.set("version", "ITU-R_BS.2076-1")
+        programme = ET.SubElement(adm, "audioProgramme", {
+            "audioProgrammeID": "APR_1001", "audioProgrammeName": programme_name,
+            "start": timecode(0), "end": timecode(duration),
+        })  # fmt: skip
+        ET.SubElement(programme, "audioContentIDRef").text = "ACO_1001"
+        content = ET.SubElement(adm, "audioContent", {
+            "audioContentID": "ACO_1001", "audioContentName": content_name,
+        })  # fmt: skip
+        for object_id, *_ in elements:
+            ET.SubElement(content, "audioObjectIDRef").text = object_id
+        if include_dialogue:
+            # present only for the schema (table 2-26): the values are fixed, not a description
+            ET.SubElement(content, "dialogue", {"mixedContentKind": "0"}).text = "2"
+
+        for object_id, pack, (_, kind), elem_tracks in elements:
+            obj = ET.SubElement(adm, "audioObject", {
+                "audioObjectID": object_id, "audioObjectName": object_name(kind, elem_tracks),
+                "start": timecode(0), "duration": timecode(duration),
+            })  # fmt: skip
+            ET.SubElement(obj, "audioPackFormatIDRef").text = pack
+            for index in elem_tracks:
+                ET.SubElement(obj, "audioTrackUIDRef").text = track_ids(index)["uid"]
+
+        for _, pack, (code, kind), elem_tracks in elements:
+            element = ET.SubElement(adm, "audioPackFormat", {
+                "audioPackFormatID": pack, "audioPackFormatName": object_name(kind, elem_tracks),
+                "typeLabel": code, "typeDefinition": kind,
+            })  # fmt: skip
+            for index in elem_tracks:
+                ET.SubElement(element, "audioChannelFormatIDRef").text = track_ids(index)["channel"]
+
+        for index, track in enumerate(tracks):
+            ids = track_ids(index)
+            code, kind = channel_type(index, track)
+            channel = ET.SubElement(adm, "audioChannelFormat", {
+                "audioChannelFormatID": ids["channel"], "audioChannelFormatName": track.name,
+                "typeLabel": code, "typeDefinition": kind,
+            })  # fmt: skip
+            populate_channel(channel, index, track, ids, duration)
+
+        for index, track in enumerate(tracks):
+            ids = track_ids(index)
+            stream = ET.SubElement(adm, "audioStreamFormat", {
+                "audioStreamFormatID": ids["stream"], "audioStreamFormatName": f"PCM_{track.name}",
+                "formatLabel": "0001", "formatDefinition": "PCM",
+            })  # fmt: skip
+            ET.SubElement(stream, "audioChannelFormatIDRef").text = ids["channel"]
+            if stream_pack_ref:
+                ET.SubElement(stream, "audioPackFormatIDRef").text = packs[index]
+            ET.SubElement(stream, "audioTrackFormatIDRef").text = ids["track"]
+
+        for index, track in enumerate(tracks):
+            ids = track_ids(index)
+            element = ET.SubElement(adm, "audioTrackFormat", {
+                "audioTrackFormatID": ids["track"], "audioTrackFormatName": f"PCM_{track.name}",
+                "formatLabel": "0001", "formatDefinition": "PCM",
+            })  # fmt: skip
+            ET.SubElement(element, "audioStreamFormatIDRef").text = ids["stream"]
+
+        for index in range(len(tracks)):
+            ids = track_ids(index)
+            uid = ET.SubElement(adm, "audioTrackUID", {
+                "UID": ids["uid"], "sampleRate": str(sample_rate), "bitDepth": str(BIT_DEPTH),
+            })  # fmt: skip
+            ET.SubElement(uid, "audioTrackFormatIDRef").text = ids["track"]
+            ET.SubElement(uid, "audioPackFormatIDRef").text = packs[index]
+
+        ET.indent(root)
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)

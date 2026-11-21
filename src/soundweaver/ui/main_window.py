@@ -37,13 +37,12 @@ from qfluentwidgets import (
 from soundweaver.core import ffmpeg
 from soundweaver.core.i18n import get_language, set_language, t
 from soundweaver.core.planning import find_target_clash
-from soundweaver.core.playback import PlaybackEngine
 from soundweaver.core.project import Project
 from soundweaver.core.runner import Outcome
 from soundweaver.core.sources import kind_of
 from soundweaver.features.batch.panel import BatchPanel
-from soundweaver.features.batch.planner import BatchPlan
 from soundweaver.features.monitor import MonitorPage
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.player_bar import PlayerBar
 from soundweaver.features.source.panel import SourcePanel
 from soundweaver.features.tasks.panel import TasksPage
@@ -53,6 +52,8 @@ from soundweaver.ui.export_workflow import (
     BatchSelection,
     ExportAssessment,
     assess_exports,
+    confirm_batch,
+    confirm_overwrite,
     plan_single,
 )
 from soundweaver.ui.feature import PageHeader
@@ -332,7 +333,6 @@ class MainWindow(FluentWindow):
         self.mode.currentChanged.connect(self._mode_changed)
 
         self.outputs = OutputList(self.panels)
-        self.outputs.itemClicked.connect(self._open_output_settings)
         self.outputs.itemActivated.connect(self._open_output_settings)
         outputs = widgets.section(t("inputs.outputs_section"), self.outputs)
 
@@ -482,7 +482,7 @@ class MainWindow(FluentWindow):
             return
         if assessment.batch_plan is not None:
             plan = assessment.batch_plan
-            if not self._confirm_batch(plan):
+            if not confirm_batch(self, self.batch.tracks, plan):
                 return
             notes = plan.skipped
         else:
@@ -499,7 +499,7 @@ class MainWindow(FluentWindow):
         if clash := find_target_clash(plan.inputs, plan.steps):
             fluent.tell(self, t("status.cannot_start"), clash)
             return
-        if not self._confirm_overwrite(plan.targets):
+        if not confirm_overwrite(self, plan.targets):
             return
         try:
             for out in plan.output_dirs:
@@ -516,42 +516,6 @@ class MainWindow(FluentWindow):
         self._go(ROUTE_TASKS)
         self._set_running(True)
         self.tasks_page.start(plan.steps)
-
-    def _confirm_batch(self, plan: BatchPlan) -> bool:
-        left = len(self.batch.tracks) - plan.tracks
-        if not left and not plan.skipped:
-            return True
-        lines = [t("batch.confirm_summary", tracks=plan.tracks, steps=len(plan.steps))]
-        if left:
-            lines.append(t("batch.confirm_skipped_tracks", count=left))
-        if plan.skipped:
-            lines.append(t("batch.confirm_skipped_outputs", count=len(plan.skipped)))
-        details = [
-            t("common.labeled", label=f"{index:02d} {track.audio.name}", text=text)
-            for index, (track, (text, problem)) in enumerate(
-                zip(self.batch.tracks, plan.status, strict=True), 1
-            )
-            if problem
-        ]
-        return fluent.ask(
-            self,
-            t("batch.confirm_title"),
-            "\n".join(lines),
-            "\n".join(details + plan.skipped),
-            t("action.continue"),
-        )
-
-    def _confirm_overwrite(self, targets: list[Path]) -> bool:
-        existing = [target for target in targets if target.exists()]
-        if not existing:
-            return True
-        return fluent.ask(
-            self,
-            t("status.confirm_overwrite_title"),
-            t("status.confirm_overwrite_body", count=len(existing)),
-            "\n".join(p.name for p in existing),
-            t("action.overwrite"),
-        )
 
     def _ask_cancel(self) -> None:
         if self.tasks_page.running and fluent.ask(

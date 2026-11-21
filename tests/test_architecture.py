@@ -49,6 +49,26 @@ class ArchitectureTests(unittest.TestCase):
                     violations.append(f"{py.relative_to(ROOT)} -> {mod}")
         self.assertEqual(violations, [])
 
+    def test_core_is_qt_free(self) -> None:
+        violations = [
+            f"{py.relative_to(ROOT)} -> {mod}"
+            for py in (SRC / "core").rglob("*.py")
+            for mod in _imported_modules(py)
+            if mod.startswith(("PySide6", "qfluentwidgets"))
+        ]
+        self.assertEqual(violations, [])
+
+    def test_ui_only_imports_features_at_shell_boundary(self) -> None:
+        shell_files = {SRC / "ui" / "main_window.py", SRC / "ui" / "feature_registry.py"}
+        violations = [
+            f"{py.relative_to(ROOT)} -> {mod}"
+            for py in (SRC / "ui").rglob("*.py")
+            if py not in shell_files
+            for mod in _imported_modules(py)
+            if mod.startswith("soundweaver.features")
+        ]
+        self.assertEqual(violations, [])
+
     def test_no_cross_feature_imports(self) -> None:
         violations: list[str] = []
         features_dir = SRC / "features"
