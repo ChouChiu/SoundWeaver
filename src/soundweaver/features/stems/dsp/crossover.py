@@ -15,7 +15,6 @@ them.
 from __future__ import annotations
 
 import numpy as np
-from scipy.signal import butter, sosfilt, sosfilt_zi
 
 from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.pcm import BLOCK_FRAMES, AudioData
@@ -26,6 +25,8 @@ ORDER = 2
 
 def lowpass_sections(sample_rate: int, cutoff_hz: float) -> np.ndarray:
     """The second-order sections of the Butterworth low-pass run in each direction."""
+    from scipy.signal import butter
+
     nyquist = sample_rate / 2.0
     # A corner at or above Nyquist describes no filter, and scipy rejects it:
     # a low sample rate must not fail a crossover that is valid at 48 kHz.
@@ -48,6 +49,8 @@ def lowpass(
     state of its first sample, so an edge that is not silent does not ring.
     """
     sections = lowpass_sections(source.sample_rate, cutoff_hz)
+    from scipy.signal import sosfilt, sosfilt_zi
+
     steady = sosfilt_zi(sections)[:, None, :]
     frames = source.frames
     starts = range(0, frames, BLOCK_FRAMES)

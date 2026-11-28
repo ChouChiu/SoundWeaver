@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -19,28 +19,70 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     CheckBox,
+    InfoBar,
+    InfoBarPosition,
     PillPushButton,
     PushButton,
-    SegmentedWidget,
     SimpleCardWidget,
     TitleLabel,
     ToolButton,
 )
 
 from soundweaver.core.audio import AudioInfo
-from soundweaver.core.codecs import av3a, mpegh
+from soundweaver.core.codecs import mpegh
 from soundweaver.core.i18n import t
-from soundweaver.core.playback import SILENCE_DB, ObjectSnapshot, PlaybackEngine
+from soundweaver.core.playback_mix import SILENCE_DB, ObjectSnapshot
 from soundweaver.core.renderer import RENDERER_DIR
 from soundweaver.core.sources import AUDIO_SUFFIXES, is_audio
 from soundweaver.core.speakers import LAYOUTS, atmos_layout
 from soundweaver.core.ttml import parse_ttml_lines
 from soundweaver.features.monitor.meters import MeterRow, object_color
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist import PlaylistView
 from soundweaver.features.monitor.room_canvas import Room3DCanvas
-from soundweaver.features.monitor.webgl_view import WebGLMonitorWidget
+from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers
 from soundweaver.ui import fluent, widgets
 from soundweaver.ui.scrolling import DirectListWidget, DirectScrollArea
+
+_MONITOR_PAGE = RENDERER_DIR / "dist" / "monitor.html"
+
+
+class PlaceholderCanvas(QWidget):
+    """Lightweight stand-in until the Monitor page is first shown and WebGL loads."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(360, 300)
+
+    def set_view(self, _view: str) -> None:
+        pass
+
+    def set_show_labels(self, _on: bool) -> None:
+        pass
+
+    def set_show_speakers(self, _on: bool) -> None:
+        pass
+
+    def set_show_drop(self, _on: bool) -> None:
+        pass
+
+    def set_style(self, _style: str) -> None:
+        pass
+
+    def set_mode(self, _mode: str) -> None:
+        pass
+
+    def set_layers(self, _upper: bool, _middle: bool, _lower: bool) -> None:
+        pass
+
+    def set_speakers(self, _speakers) -> None:
+        pass
+
+    def set_selected_object(self, _index: int | None) -> None:
+        pass
+
+    def update_telemetry(self, _ch_dbs: list[float], _objs: list[ObjectSnapshot]) -> None:
+        pass
 
 
 class MonitorPage(QWidget):
@@ -51,31 +93,43 @@ class MonitorPage(QWidget):
     def __init__(self, engine: PlaybackEngine, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.engine = engine
+        self._settings = QSettings()
         self.setAcceptDrops(True)
         self._lyrics: list[tuple[float, float, str]] = []
+        self._lyric_index = 0
         self._meter_mode = "channels"
         self._meter_rows: list[MeterRow] = []
         self._object_ids: tuple[int, ...] = ()
         self._selected_object: int | None = None
         self._telemetry: tuple[list[float], list[ObjectSnapshot]] = ([], [])
+        self._canvas_pending = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(widgets.SECTION_SPACING)
+        root.addWidget(TitleLabel(t("monitor.title"), self))
+        root.addWidget(self._build_header())
 
-        # Header + Layout / CICP + Binaural + Full-window
+        splitter = self._splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        splitter.setHandleWidth(8)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_playlist_card(splitter))
+        splitter.addWidget(self._build_canvas_card(splitter))
+        splitter.addWidget(self._build_meters_card(splitter))
+        splitter.setSizes([240, 620, 300])
+        root.addWidget(splitter, 1)
+
+        self.engine.meters_updated.connect(self._on_meters)
+        self.engine.position_changed.connect(self._on_position)
+        self.engine.track_loaded.connect(self._on_track_loaded)
+        self.engine.track_cleared.connect(self._on_track_cleared)
+        self._rebuild_meters()
+
+    def _build_header(self) -> QWidget:
         view_controls = QWidget()
         hdr = QHBoxLayout(view_controls)
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(widgets.INLINE_SPACING)
-        root.addWidget(TitleLabel(t("monitor.title"), self))
-
-        self.binaural_btn = PillPushButton(fluent.icon("headphones"), t("monitor.binaural"), self)
-        self.binaural_btn.setCheckable(True)
-        self.binaural_btn.setEnabled(av3a.find_binaural_renderer() is not None)
-        self.binaural_btn.setToolTip(t("monitor.binaural_tip"))
-        self.binaural_btn.toggled.connect(self.engine.set_binaural)
-        hdr.addWidget(self.binaural_btn)
 
         self.mode_box = fluent.ComboBox(self)
         widgets.name_control(self.mode_box, t("monitor.view_mode"))
@@ -90,6 +144,7 @@ class MonitorPage(QWidget):
             self.layout_box.addItem(spk.name, spk.name)
         self.layout_box.setCurrentIndex(self.layout_box.findData(self.engine.layout.name))
         self.layout_box.currentIndexChanged.connect(self._on_layout_changed)
+
         render_controls = QWidget()
         render = QHBoxLayout(render_controls)
         render.setContentsMargins(0, 0, 0, 0)
@@ -114,28 +169,25 @@ class MonitorPage(QWidget):
         hdr.addWidget(self.full_btn)
         hdr.addStretch(1)
         render.addStretch(1)
-        root.addWidget(widgets.AdaptiveColumns(view_controls, render_controls, breakpoint=0))
+        return widgets.AdaptiveColumns(view_controls, render_controls, breakpoint=0)
 
-        splitter = self._splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setHandleWidth(8)
-        splitter.setChildrenCollapsible(False)
-
-        # Left: Playlist + Synced Lyrics (Fluent ListWidget)
+    def _build_playlist_card(self, splitter: QSplitter) -> SimpleCardWidget:
         left = SimpleCardWidget(splitter)
         left.setMinimumWidth(224)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(12, 12, 12, 12)
-        left_lay.setSpacing(8)
-        left_tabs = SegmentedWidget(left)
+        left_lay.setSpacing(widgets.ROW_SPACING)
+        left_tabs = widgets.SegmentedChoice(left)
         left_stack = QStackedWidget(left)
 
         pl_page = QWidget(left_stack)
         pl_lay = QVBoxLayout(pl_page)
         pl_lay.setContentsMargins(0, 2, 0, 0)
-        pl_lay.setSpacing(8)
+        pl_lay.setSpacing(widgets.ROW_SPACING)
         pl_btns = QHBoxLayout()
         pl_btns.setSpacing(6)
         btn_add = PushButton(fluent.icon("list-add"), t("monitor.add_tracks"), pl_page)
+        widgets.focus_ring(btn_add)
         btn_add.setMinimumWidth(btn_add.sizeHint().width())
         btn_add.clicked.connect(self._browse_tracks)
         btn_clear = ToolButton(fluent.icon("edit-clear-all"), pl_page)
@@ -159,21 +211,22 @@ class MonitorPage(QWidget):
         self.lyrics_list.setAccessibleName(t("monitor.lyrics"))
         left_stack.addWidget(pl_page)
         left_stack.addWidget(self.lyrics_list)
-        left_tabs.addItem("playlist", t("monitor.playlist"), lambda: left_stack.setCurrentIndex(0))
-        left_tabs.addItem("lyrics", t("monitor.lyrics"), lambda: left_stack.setCurrentIndex(1))
+        left_tabs.add_choice("playlist", t("monitor.playlist"), lambda: left_stack.setCurrentIndex(0))
+        left_tabs.add_choice("lyrics", t("monitor.lyrics"), lambda: left_stack.setCurrentIndex(1))
         left_tabs.setCurrentItem("playlist")
         left_lay.addWidget(left_tabs)
         left_lay.addWidget(left_stack, 1)
+        return left
 
-        # Center: 3D Monitor + Viewpoints + Options / WalkMix Layers
+    def _build_canvas_card(self, splitter: QSplitter) -> SimpleCardWidget:
         center = SimpleCardWidget(splitter)
         center.setMinimumWidth(360)
         c_lay = QVBoxLayout(center)
         c_lay.setContentsMargins(12, 12, 12, 12)
-        c_lay.setSpacing(8)
+        c_lay.setSpacing(widgets.ROW_SPACING)
         vp_row = QHBoxLayout()
-        vp_row.setSpacing(8)
-        view_box = fluent.ComboBox(center)
+        vp_row.setSpacing(widgets.ROW_SPACING)
+        self.view_box = view_box = fluent.ComboBox(center)
         widgets.name_control(view_box, t("monitor.viewpoint"))
         for preset in ("iso", "top", "front", "back", "left", "right"):
             view_box.addItem(t(f"option.view.{preset}"), preset)
@@ -187,7 +240,7 @@ class MonitorPage(QWidget):
         vp_row.addWidget(self.style_box)
 
         opt_row = QHBoxLayout()
-        opt_row.setSpacing(12)
+        opt_row.setSpacing(widgets.FIELD_SPACING)
         self.chk_labels = CheckBox(t("soundfield.labels"), center)
         self.chk_labels.setChecked(True)
         self.chk_labels.toggled.connect(lambda on: self.canvas_3d.set_show_labels(on))
@@ -195,9 +248,9 @@ class MonitorPage(QWidget):
         self.chk_speakers.toggled.connect(lambda on: self.canvas_3d.set_show_speakers(on))
         self.chk_drop = CheckBox(t("soundfield.drop"), center)
         self.chk_drop.toggled.connect(lambda on: self.canvas_3d.set_show_drop(on))
-        opt_row.addWidget(self.chk_labels)
-        opt_row.addWidget(self.chk_speakers)
-        opt_row.addWidget(self.chk_drop)
+        for chk in (self.chk_labels, self.chk_speakers, self.chk_drop):
+            widgets.focus_ring(chk)
+            opt_row.addWidget(chk)
 
         self.btn_upper = PillPushButton(t("monitor.layer.upper"), center)
         self.btn_middle = PillPushButton(t("monitor.layer.middle"), center)
@@ -205,36 +258,35 @@ class MonitorPage(QWidget):
         for b in (self.btn_upper, self.btn_middle, self.btn_lower):
             b.setCheckable(True)
             b.setChecked(True)
+            widgets.focus_ring(b)
             b.toggled.connect(self._sync_layers)
             b.setVisible(False)
             opt_row.addWidget(b)
         opt_row.addStretch(1)
 
         self._center_lay = c_lay
-        if (
-            QGuiApplication.platformName() != "offscreen"
-            and (RENDERER_DIR / "dist" / "monitor.html").is_file()
-        ):
-            web = WebGLMonitorWidget(self.engine, center)
-            web.render_failed.connect(self._fallback_to_software_canvas)
-            self.canvas_3d: WebGLMonitorWidget | Room3DCanvas = web
+        if QGuiApplication.platformName() != "offscreen" and _MONITOR_PAGE.is_file():
+            self.canvas_3d: QWidget = PlaceholderCanvas(center)
+            self._canvas_pending = True
         else:
-            self.canvas_3d = Room3DCanvas(self.engine, center)
+            self.canvas_3d = Room3DCanvas(center)
         c_lay.addLayout(vp_row)
         c_lay.addLayout(opt_row)
         c_lay.addWidget(self.canvas_3d, 1)
+        self._sync_speakers()
+        return center
 
-        # Right: Live Meters + M/S
+    def _build_meters_card(self, splitter: QSplitter) -> SimpleCardWidget:
         right = SimpleCardWidget(splitter)
         right.setMinimumWidth(280)
         r_lay = QVBoxLayout(right)
         r_lay.setContentsMargins(12, 12, 12, 12)
-        r_lay.setSpacing(8)
+        r_lay.setSpacing(widgets.ROW_SPACING)
         r_hdr = QHBoxLayout()
         r_hdr.setSpacing(6)
-        m_tabs = SegmentedWidget(right)
-        m_tabs.addItem("channels", t("monitor.channels"), lambda: self._set_meter_mode("channels"))
-        m_tabs.addItem("objects", t("monitor.objects"), lambda: self._set_meter_mode("objects"))
+        m_tabs = widgets.SegmentedChoice(right)
+        m_tabs.add_choice("channels", t("monitor.channels"), lambda: self._set_meter_mode("channels"))
+        m_tabs.add_choice("objects", t("monitor.objects"), lambda: self._set_meter_mode("objects"))
         m_tabs.setCurrentItem(self._meter_mode)
         btn_clear_ms = ToolButton(fluent.icon("edit-clear"), right)
         widgets.name_control(btn_clear_ms, t("monitor.clear_ms"))
@@ -256,18 +308,21 @@ class MonitorPage(QWidget):
         scroll.setWidget(self._meter_container)
         scroll.enableTransparentBackground()
         r_lay.addWidget(scroll, 1)
+        return right
 
-        splitter.addWidget(left)
-        splitter.addWidget(center)
-        splitter.addWidget(right)
-        splitter.setSizes([240, 620, 300])
-        root.addWidget(splitter, 1)
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._ensure_canvas()
 
-        self.engine.meters_updated.connect(self._on_meters)
-        self.engine.position_changed.connect(self._on_position)
-        self.engine.track_loaded.connect(self._on_track_loaded)
-        self.engine.track_cleared.connect(self._on_track_cleared)
-        self._rebuild_meters()
+    def _ensure_canvas(self) -> None:
+        if not self._canvas_pending:
+            return
+        self._canvas_pending = False
+        from soundweaver.features.monitor.webgl_view import WebGLMonitorWidget
+
+        web = WebGLMonitorWidget(self.canvas_3d.parentWidget())
+        web.render_failed.connect(self._fallback_to_software_canvas)
+        self._swap_canvas(web)
 
     def minimumSizeHint(self) -> QSize:
         widest_card = max(
@@ -290,22 +345,36 @@ class MonitorPage(QWidget):
                 [240, 620, 300] if orientation == Qt.Orientation.Horizontal else [180, 410, 240]
             )
 
+    def _swap_canvas(self, new_canvas: QWidget) -> None:
+        old = self.canvas_3d
+        new_canvas.set_view(self.view_box.currentData())
+        new_canvas.set_show_labels(self.chk_labels.isChecked())
+        new_canvas.set_show_speakers(self.chk_speakers.isChecked())
+        new_canvas.set_show_drop(self.chk_drop.isChecked())
+        new_canvas.set_style(self.style_box.currentData())
+        new_canvas.set_mode(self.mode_box.currentData())
+        new_canvas.set_layers(
+            self.btn_upper.isChecked(), self.btn_middle.isChecked(), self.btn_lower.isChecked()
+        )
+        self._center_lay.replaceWidget(old, new_canvas)
+        old.hide()
+        old.deleteLater()
+        self.canvas_3d = new_canvas
+        self._sync_speakers()
+        new_canvas.set_selected_object(self._selected_object)
+        new_canvas.update_telemetry(*self._telemetry)
+
     def _fallback_to_software_canvas(self) -> None:
         if isinstance(self.canvas_3d, Room3DCanvas):
             return
-        old = self.canvas_3d
-        sw = Room3DCanvas(self.engine, old.parentWidget())
-        sw.set_show_labels(self.chk_labels.isChecked())
-        sw.set_show_speakers(self.chk_speakers.isChecked())
-        sw.set_show_drop(self.chk_drop.isChecked())
-        sw.set_style(self.style_box.currentData())
-        sw.set_mode(str(self.mode_box.currentData() or "room"))
-        sw.set_layers(self.btn_upper.isChecked(), self.btn_middle.isChecked(), self.btn_lower.isChecked())
-        self._center_lay.replaceWidget(old, sw)
-        old.deleteLater()
-        self.canvas_3d = sw
-        sw.set_selected_object(self._selected_object)
-        sw.update_telemetry(*self._telemetry)
+        self._swap_canvas(Room3DCanvas(self.canvas_3d.parentWidget()))
+        InfoBar.warning(
+            "",
+            t("monitor.webgl_fallback"),
+            duration=5000,
+            position=InfoBarPosition.TOP,
+            parent=self.window(),
+        )
 
     def _on_full_toggled(self, on: bool) -> None:
         self.full_btn.setIcon(fluent.icon("view-restore" if on else "view-fullscreen"))
@@ -323,13 +392,15 @@ class MonitorPage(QWidget):
         )
 
     def _on_mode_changed(self) -> None:
-        mode = str(self.mode_box.currentData() or "room")
+        mode = self.mode_box.currentData()
         is_sph = mode == "spherical"
         self.canvas_3d.set_mode(mode)
+        self._sync_speakers()
         self.layout_lbl.setVisible(not is_sph)
         self.layout_box.setVisible(not is_sph)
         self.cicp_box.setVisible(is_sph)
         self.style_box.setEnabled(not is_sph)
+        self._sync_label_visibility()
         self.chk_speakers.setVisible(not is_sph)
         self.chk_drop.setVisible(not is_sph)
         for b in (self.btn_upper, self.btn_middle, self.btn_lower):
@@ -337,15 +408,28 @@ class MonitorPage(QWidget):
 
     def _on_style_changed(self) -> None:
         self.canvas_3d.set_style(self.style_box.currentData())
+        self._sync_label_visibility()
+
+    def _sync_label_visibility(self) -> None:
+        self.chk_labels.setVisible(
+            self.mode_box.currentData() == "spherical" or self.style_box.currentData() != "logic"
+        )
+
+    def _sync_speakers(self) -> None:
+        if self.mode_box.currentData() == "spherical":
+            speakers = spherical_speakers(mpegh.cicp_layout(self.engine.cicp))
+        else:
+            speakers = room_speakers(self.engine.layout)
+        self.canvas_3d.set_speakers(speakers)
 
     def _on_layout_changed(self) -> None:
-        self.engine.set_layout(atmos_layout(str(self.layout_box.currentData() or "")))
-        self.canvas_3d.sync_speakers()
+        self.engine.set_layout(atmos_layout(self.layout_box.currentData()))
+        self._sync_speakers()
         self._rebuild_meters()
 
     def _on_cicp_changed(self) -> None:
-        self.engine.set_cicp(int(self.cicp_box.currentData() or 13))
-        self.canvas_3d.sync_speakers()
+        self.engine.set_cicp(self.cicp_box.currentData())
+        self._sync_speakers()
         self._rebuild_meters()
 
     def _set_meter_mode(self, mode: str) -> None:
@@ -443,6 +527,7 @@ class MonitorPage(QWidget):
 
         self.lyrics_list.clear()
         self._lyrics = []
+        self._lyric_index = 0
         ttml = path.with_suffix(".ttml")
         if ttml.is_file():
             self._lyrics = parse_ttml_lines(ttml)
@@ -450,13 +535,19 @@ class MonitorPage(QWidget):
                 self.lyrics_list.addItem(text)
 
     def _on_position(self, sec: float) -> None:
-        if not self._lyrics:
+        lyrics = self._lyrics
+        if not lyrics:
             return
-        active = -1
-        for i, (b, e, _txt) in enumerate(self._lyrics):
-            if b <= sec <= (e if e > b else b + 5.0):
-                active = i
+        idx = self._lyric_index
+        if idx >= len(lyrics) or sec < lyrics[idx][0]:
+            idx = 0
+        while idx < len(lyrics):
+            b, e, _txt = lyrics[idx]
+            if sec <= (e if e > b else b + 5.0):
                 break
+            idx += 1
+        self._lyric_index = idx
+        active = idx if idx < len(lyrics) and lyrics[idx][0] <= sec else -1
         if active >= 0 and active != self.lyrics_list.currentRow():
             self.lyrics_list.setCurrentRow(active)
             item = self.lyrics_list.item(active)
@@ -465,13 +556,31 @@ class MonitorPage(QWidget):
 
     def add_paths(self, paths: list[Path]) -> None:
         playlist = self.playlist_list
+        added = 0
+        skipped = 0
         for path in paths:
             if path.is_dir():
+                found = False
                 for child in sorted(path.rglob("*")):
                     if is_audio(child):
                         playlist.append_track(child)
-            elif path.is_file():
+                        added += 1
+                        found = True
+                if not found:
+                    skipped += 1
+            elif path.is_file() and is_audio(path):
                 playlist.append_track(path)
+                added += 1
+            else:
+                skipped += 1
+        if skipped and not added:
+            InfoBar.warning(
+                "",
+                t("monitor.unsupported_drop"),
+                duration=4000,
+                position=InfoBarPosition.TOP,
+                parent=self.window(),
+            )
         if playlist.active_row < 0 and playlist.count():
             self.play_index(0)
 
@@ -514,6 +623,7 @@ class MonitorPage(QWidget):
     def _on_track_cleared(self) -> None:
         self.lyrics_list.clear()
         self._lyrics = []
+        self._lyric_index = 0
         self._reset_objects()
 
     def _browse_tracks(self) -> None:
@@ -521,10 +631,11 @@ class MonitorPage(QWidget):
         files, _ = QFileDialog.getOpenFileNames(
             self,
             t("monitor.add_tracks"),
-            str(Path.home()),
-            f"Audio ({exts});;All (*.*)",
+            self._settings.value("last_dir", str(Path.home())),
+            t("monitor.audio_filter", exts=exts),
         )
         if files:
+            self._settings.setValue("last_dir", str(Path(files[0]).parent))
             self.add_paths([Path(f) for f in files])
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:

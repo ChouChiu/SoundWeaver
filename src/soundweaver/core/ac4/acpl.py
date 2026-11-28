@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.signal import lfilter
 
 from soundweaver.core.atmos.bitstream import BitReader
 
@@ -229,7 +228,7 @@ class Module:
         diffs, values = data.params[name]
         prev = self.q_prev.get(name, np.zeros(bands))
         out = []
-        for diff, v in zip(diffs, values):
+        for diff, v in zip(diffs, values, strict=False):
             v = np.asarray(v, dtype=float)
             q = np.cumsum(v) if diff == 0 else prev[: len(v)] + v
             out.append(q)
@@ -239,6 +238,8 @@ class Module:
 
     def decorrelate(self, x: np.ndarray) -> np.ndarray:
         """Pseudocode 111: delay then all-pass IIR, per region, the state kept across frames."""
+        from scipy.signal import lfilter
+
         y = np.zeros_like(x)
         for r, (first, end, delay) in enumerate(_REGIONS):
             a = np.asarray(_DECORRELATORS[self.decorrelator][r])
@@ -253,6 +254,8 @@ class Module:
         peak held slot by slot and the two smoothers run as one-pole filters."""
         if not u.shape[1]:
             return u.copy()
+        from scipy.signal import lfilter
+
         energy = _DUCK_BANDS @ (u.real**2 + u.imag**2)  # [band, slot]
         peak = np.empty_like(energy)
         held = self.peak
@@ -296,7 +299,7 @@ def _alpha_beta(module: Module, data: AcplData, config: AcplConfig, alpha: str, 
         (_ALPHA_COARSE, _IBETA_COARSE, _BETA_COARSE, 16) if coarse else (_ALPHA_FINE, _IBETA_FINE, _BETA_FINE, 32)
     )  # fmt: skip
     alphas, betas = [], []
-    for a, b in zip(qa, qb):
+    for a, b in zip(qa, qb, strict=False):
         ai = np.clip(a, 0, top).astype(int)
         bi = np.clip(b, 0, b_tab.shape[0] - 1).astype(int)
         da, db = np.asarray(a_tab)[ai], b_tab[bi, np.asarray(i_tab)[ai]]

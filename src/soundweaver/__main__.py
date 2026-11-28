@@ -38,6 +38,13 @@ def main() -> int:
     app.setOrganizationName("SoundWeaver")
     app.setApplicationName("SoundWeaver")
 
+    # Warm the font catalogue while the rest of startup runs: the first font list
+    # otherwise runs `fc-list` on the GUI thread and delays first paint. QFontDatabase
+    # needs the application object, so this waits for it; Qt 6 reads are thread-safe.
+    from soundweaver.ui.fonts import warm_async
+
+    warm_async()
+
     # Initialize localization
     settings = QSettings()
     lang = settings.value("language", None)

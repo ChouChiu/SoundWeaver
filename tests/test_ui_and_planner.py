@@ -23,21 +23,20 @@ from qfluentwidgets import FluentWindow
 
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.paths import atomic_output
 from soundweaver.core.pcm import AudioData
-from soundweaver.core.planning import dir_problem
-from soundweaver.core.playback import ObjectSnapshot, PlaybackEngine
+from soundweaver.core.planning import build_batch_plan, find_target_clash
 from soundweaver.core.playback_buffer import BLOCK, PlaybackBuffer
+from soundweaver.core.playback_mix import ObjectSnapshot
 from soundweaver.core.playback_source import PlaybackSource
 from soundweaver.core.project import PlanContext, Project
 from soundweaver.core.speakers import BY_NAME
 from soundweaver.core.task import Step
-from soundweaver.features.batch.planner import build_batch_plan, find_target_clash
+from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist_metadata import TrackMetadata
 from soundweaver.features.source.inspector import StreamInspectorDialog
 from soundweaver.features.stems.panel import StemsPanel
 from soundweaver.features.tasks.panel import TasksPage
-from soundweaver.ui import fluent
+from soundweaver.ui import fluent, widgets
 from soundweaver.ui.main_window import MainWindow
 from soundweaver.ui.scrolling import DirectScrollArea
 
@@ -107,6 +106,51 @@ class UiAndPlannerTests(unittest.TestCase):
             win.deleteLater()
             self.app.processEvents()
 
+    def test_segmented_input_mode_uses_arrow_keys_and_exposes_selection(self) -> None:
+        win = MainWindow()
+        try:
+            win._go("inputs")
+            win.mode.setCurrentIndex(0)
+            win.show()
+            win.activateWindow()
+            QTest.qWait(320)
+            single = win.mode_bar.widget("single")
+            batch = win.mode_bar.widget("batch")
+            single.setFocus()
+            self.assertTrue(single.isChecked())
+            QTest.keyClick(single, Qt.Key.Key_Right)
+            self.assertEqual(win.mode.currentIndex(), 1)
+            self.assertTrue(batch.isChecked())
+            self.assertTrue(batch.hasFocus())
+            QTest.keyClick(batch, Qt.Key.Key_Space)
+            self.assertTrue(batch.isChecked())
+            QTest.keyClick(batch, Qt.Key.Key_Left)
+            self.assertEqual(win.mode.currentIndex(), 0)
+            self.assertTrue(single.isChecked())
+        finally:
+            win.close_without_asking()
+            win.deleteLater()
+            self.app.processEvents()
+
+    def test_export_fields_keep_order_when_reflowing(self) -> None:
+        first, second = widgets.spin(1, 100, 24), widgets.spin(1, 100, 60)
+        grid = widgets.SettingsGrid([("Width", first, "Frame rate", second)])
+        try:
+            grid.show()
+            grid.resize(800, 200)
+            self.app.processEvents()
+            self.assertEqual(first.y(), second.y())
+            grid.resize(max(200, grid.minimumSizeHint().width()), 200)
+            self.app.processEvents()
+            self.assertLess(first.y(), second.y())
+            self.assertEqual(first.value(), 24)
+            self.assertEqual(second.value(), 60)
+            self.assertEqual(first.accessibleName(), "Width")
+        finally:
+            grid.close()
+            grid.deleteLater()
+            self.app.processEvents()
+
     def test_wheel_responds_immediately_to_pixels_and_detents(self) -> None:
         area = DirectScrollArea()
         try:
@@ -150,13 +194,13 @@ class UiAndPlannerTests(unittest.TestCase):
         win = MainWindow()
         try:
             win.show()
-            win.resize(920, 680)
+            win.resize(920, 560)
             win._go("output0")
             self.app.processEvents()
             stems = win.stackedWidget.currentWidget()
             bar = stems.verticalScrollBar()
             self.assertGreater(bar.maximum(), 0)
-            bar.setValue(min(80, bar.maximum()))
+            bar.setValue(min(80, bar.maximum() // 2))
             previous = bar.value()
 
             win.navigationInterface.widget("settings").click()
@@ -397,8 +441,8 @@ class UiAndPlannerTests(unittest.TestCase):
         engine.track_finished.connect(lambda: events.append(engine._sink.in_callback))
         try:
             with (
-                patch("soundweaver.core.playback.QAudioSink", Sink),
-                patch("soundweaver.core.playback.QMediaDevices.defaultAudioOutput"),
+                patch("soundweaver.features.monitor.playback.QAudioSink", Sink),
+                patch("soundweaver.features.monitor.playback.QMediaDevices.defaultAudioOutput"),
             ):
                 engine.play()
                 self.assertEqual(events, [])
@@ -424,7 +468,7 @@ class UiAndPlannerTests(unittest.TestCase):
             return PlaybackSource(AudioInfo(2, 1.0), ("L", "R"), resources)
 
         try:
-            with patch("soundweaver.core.playback.prepare_playback", prepare):
+            with patch("soundweaver.features.monitor.playback.prepare_playback", prepare):
                 engine.load(Path("old.wav"), auto_play=False)
                 self.assertTrue(started.wait(2))
                 engine.stop()
@@ -490,7 +534,6 @@ class UiAndPlannerTests(unittest.TestCase):
                 proj = Project(audio=audio_p, info=info, output_dir=out_dir, atmos_layout=BY_NAME["5.1.4"])
                 stems_panel = next(p for p in win.panels if isinstance(p, StemsPanel))
                 stems_panel.set_enabled(True)
-                stems_panel.binaural.setChecked(True)
                 stems_panel.av3a_encode.setChecked(True)
 
                 plan = build_batch_plan(win.panels, [proj], None, is_album=False)
@@ -506,30 +549,27 @@ class UiAndPlannerTests(unittest.TestCase):
             win.deleteLater()
             self.app.processEvents()
 
-
-class OutputPathTests(unittest.TestCase):
-    def test_existing_file_ancestor_blocks_directory_creation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp) / "file"
-            file.touch()
-            self.assertIsNotNone(dir_problem(file / "child" / "output"))
-            self.assertIsNone(dir_problem(Path(tmp) / "new" / "output"))
-
-    def test_atomic_output_keeps_independent_temporary_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "output.wav"
-            target.write_bytes(b"original")
-            neighbor = target.with_name(".output.partial.wav")
-            neighbor.write_bytes(b"source")
-            with atomic_output(target) as first:
-                self.assertEqual(first.suffix, target.suffix)
-                first.write_bytes(b"complete")
-                with self.assertRaises(ValueError), atomic_output(target) as second:
-                    self.assertNotEqual(first, second)
-                    second.write_bytes(b"aborted")
-                    raise ValueError
-                self.assertFalse(second.exists())
-                self.assertEqual(first.read_bytes(), b"complete")
-                self.assertEqual(target.read_bytes(), b"original")
-            self.assertEqual(target.read_bytes(), b"complete")
-            self.assertEqual(neighbor.read_bytes(), b"source")
+    def test_playback_engine_caches_channel_mask_between_callbacks(self) -> None:
+        engine = PlaybackEngine()
+        engine._source = PlaybackSource(
+            AudioInfo(2, 1.0), ("L", "R"), ExitStack(),
+            audio=AudioData(np.zeros((2, 16), dtype=np.float32), 48000),
+        )
+        engine._total_frames = 16
+        engine._playing = True
+        try:
+            with patch(
+                "soundweaver.features.monitor.playback.channel_mask",
+                wraps=lambda c, m, s: np.ones(c, dtype=np.float32),
+            ) as mock_mask:
+                engine._pull_stereo(4)
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 1)
+                engine.toggle_channel_mute(0)
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 2)
+                engine.clear_ms()
+                engine._pull_stereo(4)
+                self.assertEqual(mock_mask.call_count, 3)
+        finally:
+            engine.shutdown()

@@ -15,7 +15,6 @@ from soundweaver.core.i18n import t
 from soundweaver.features.monitor.playlist_metadata import TrackMetadata, read_track_metadata
 from soundweaver.ui import fluent, widgets
 from soundweaver.ui.background import Each
-from soundweaver.ui.scrolling import DirectListWidget
 
 _ARTIST = Qt.ItemDataRole.UserRole + 1
 _DURATION = Qt.ItemDataRole.UserRole + 2
@@ -99,11 +98,11 @@ class _TrackDelegate(ListItemDelegate):
         painter.restore()
 
 
-class PlaylistView(DirectListWidget):
+class PlaylistView(widgets.HintList):
     remove_requested = Signal()
 
     def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent, transparent=True)
+        super().__init__(t("monitor.playlist_empty"), parent, transparent=True)
         self.setAccessibleName(t("monitor.playlist"))
         self.setUniformItemSizes(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -131,7 +130,13 @@ class PlaylistView(DirectListWidget):
     def _update_item(
         self, path: Path, item: QListWidgetItem, result: TrackMetadata | Exception
     ) -> None:
-        if isinstance(result, Exception) or self._items.get(path) is not item:
+        if self._items.get(path) is not item:
+            return
+        if isinstance(result, Exception):
+            notice = t("monitor.metadata_unreadable")
+            item.setData(_ARTIST, notice)
+            item.setToolTip(f"{path}\n{result}")
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, notice)
             return
         item.setText(result.title)
         item.setData(_ARTIST, result.artist)

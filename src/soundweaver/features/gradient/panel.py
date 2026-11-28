@@ -6,7 +6,7 @@ import logging
 
 from PySide6.QtCore import QSettings, QSize
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import TransparentToggleToolButton
 
 from soundweaver.core import motion
@@ -71,18 +71,20 @@ class GradientPanel(FeaturePanel):
         for box in (self.width_spin, self.height_spin, self.start_spin, self.span_spin):
             box.valueChanged.connect(self._update_preview)
 
-        settings_column = QVBoxLayout()
+        settings_widget = QWidget(self)
+        settings_column = QVBoxLayout(settings_widget)
+        settings_column.setContentsMargins(0, 0, 0, 0)
+        settings_column.setSpacing(widgets.SECTION_SPACING)
         settings_column.addWidget(widgets.section(t("section.colors"), colours))
         settings_column.addWidget(widgets.section(t("section.video"), frame))
-        settings_column.addStretch(1)
-        preview_column = QVBoxLayout()
-        preview_column.addWidget(widgets.section(t("section.preview"), self.preview))
-        preview_column.addStretch(1)
-        layout = QHBoxLayout(self)
+        preview_widget = widgets.section(t("section.preview"), self.preview)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-        layout.addLayout(settings_column, 1)
-        layout.addLayout(preview_column)
+        layout.addWidget(
+            widgets.AdaptiveColumns(
+                settings_widget, preview_widget, breakpoint=0, spacing=widgets.SECTION_SPACING
+            )
+        )
 
     def spec(self) -> GradientSpec:
         return GradientSpec(
