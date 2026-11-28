@@ -37,6 +37,7 @@ For features and usage, see [README.md](README.md); this file only records what 
 | 2026-11-28 | Object restoration | Decimated trajectory keys started their glides at the destination timestamps | OAMD keys begin the ramp at the source timestamp. Start each ramp at the previous retained point and interpolate the initial position at time zero after a container trim. |
 | 2026-11-28 | Playback | Native read-ahead and offline restored traces cannot share a cache entry | Read-ahead publishes the stream's native objects immediately. Use the native cache namespace for read-ahead and a separately versioned key for the offline plan. Keep SciPy imports on the restoration path so native startup stays light. |
 | 2026-11-28 | ADM interoperability | The tested Cavern reader rejects polar DirectSpeakers coordinates in compact ADM | Its parser accepts Cartesian axes only. Reproducible at Cavern commit `7d85d188`. The same E-AC-3 sample's Cartesian Dolby Atmos export opened successfully with 35 sources. |
+| 2026-11-28 | ADM export | Matching the codec display text to `ac4` hides the restoration switch for real A-JOC inputs | The probe returns `AC-4 A-JOC`. Use the Atmos flag together with ADM export eligibility for the shared JOC and A-JOC switch. In batch planning, use each track's metadata regardless of the current panel's visibility. When verifying real exports, check planner invocation because object counts can match between modes. |
 
 ---
 

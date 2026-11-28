@@ -94,13 +94,14 @@ class StemsPanel(FeaturePanel):
         self.remove_bed_placeholders.setEnabled(False)
         self.adm.toggled.connect(self._refresh_adm_options)
         self.remove_bed_placeholders.toggled.connect(self._refresh_adm_options)
-        self.restore_ajoc = self.check(
+        # Keep the settings key so the existing A-JOC preference is retained.
+        self.restore_objects = self.check(
             "stem_restore_ajoc",
-            t("stems.restore_ajoc"),
+            t("stems.restore_objects"),
             False,
-            t("stems.restore_ajoc_tip"),
+            t("stems.restore_objects_tip"),
         )
-        self.restore_ajoc.hide()
+        self.restore_objects.hide()
         self.av3a_encode = self.check("stem_av3a_encode", t("stems.av3a_text"), False)
         self.av3a_encode.setToolTip(t("stems.av3a_tip"))
         self.multichannel_box = self.combo(
@@ -173,7 +174,7 @@ class StemsPanel(FeaturePanel):
                         # label lines up with the first checkbox instead of the stack's middle
                         (t("label.atmos_metadata"), self.adm),
                         ("", self.remove_bed_placeholders),
-                        ("", self.restore_ajoc),
+                        ("", self.restore_objects),
                         (t("label.av3a_export"), self.av3a_encode),
                     ]
                 ),
@@ -241,16 +242,11 @@ class StemsPanel(FeaturePanel):
         )
 
     def _refresh_adm_options(self) -> None:
-        # Only the Dolby writer pads a bed; 360RA writes the objects the stream carries.
-        info = self._project.info
-        padding = bool(info is not None and info.atmos)
-        self.remove_bed_placeholders.setEnabled(
-            padding and self.adm.isEnabled() and self.adm.isChecked()
-        )
         project = self._project
-        self.restore_ajoc.setVisible(
-            self.adm.isEnabled() and self.adm.isChecked() and info is not None and info.codec == "ac4"
-        )
+        info = project.info
+        dolby_adm = self.adm.isEnabled() and self.adm.isChecked() and info is not None and info.atmos
+        self.remove_bed_placeholders.setEnabled(dolby_adm)
+        self.restore_objects.setVisible(dolby_adm)
         exists = bool(
             project.audio
             and project.output_dir
@@ -366,9 +362,8 @@ class StemsPanel(FeaturePanel):
         selection = self._selection(ctx)
         if not selection.has_outputs():
             return []
-        compact = (
-            selection.adm and info.atmos and self.remove_bed_placeholders.isChecked()
-        )
+        dolby_adm = selection.adm and info.atmos
+        compact = dolby_adm and self.remove_bed_placeholders.isChecked()
         # The container's own length: a 360RA master follows it where the decoder pads.
         length = round(info.duration * info.sample_rate) or None if info.duration else None
         adm = adm_target(out, audio, remove_bed_placeholders=compact) if selection.adm else None
@@ -377,7 +372,7 @@ class StemsPanel(FeaturePanel):
                 audio, out, list(selection.kinds), self.crossover.value(),
                 atmos=info.atmos, adm=adm, speakers=project.speakers,
                 remove_bed_placeholders=compact,
-                restore_objects=info.codec != "ac4" or (selection.adm and self.restore_ajoc.isChecked()),
+                restore_objects=dolby_adm and self.restore_objects.isChecked(),
                 multichannel=selection.multichannel, mono_channels=selection.mono,
                 cicp=self._cicp(),
                 av3a_encode=selection.av3a, hoa_order=info.hoa_order,

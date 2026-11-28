@@ -514,6 +514,64 @@ class UiAndPlannerTests(unittest.TestCase):
             restored.restore()
             self.assertTrue(restored.remove_bed_placeholders.isChecked())
 
+    def test_dolby_adm_restore_option_in_single_and_batch_plans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            panel = StemsPanel(settings)
+            panel.restore()
+            self.assertFalse(panel.restore_objects.isChecked())
+            projects = []
+            for name, codec in (("joc", "ATSC A/52B (AC-3, E-AC-3)"), ("ajoc", "AC-4 A-JOC")):
+                audio = root / f"{name}.m4a"
+                audio.touch()
+                projects.append(Project(audio=audio, output_dir=root, info=AudioInfo(
+                    6, 3.0, atmos=True, codec=codec,
+                )))
+
+            for project in projects:
+                with self.subTest(format=project.info.codec):
+                    panel.adm.setChecked(False)
+                    panel.refresh(project)
+                    self.assertTrue(panel.restore_objects.isHidden())
+                    panel.adm.setChecked(True)
+                    self.assertFalse(panel.restore_objects.isHidden())
+
+            with patch("soundweaver.features.stems.service.decode_atmos") as decode:
+                decode.return_value.speakers = None
+                for restore in (False, True):
+                    panel.restore_objects.setChecked(restore)
+                    single_steps = [panel.plan(PlanContext(project))[0] for project in projects]
+                    batch = build_batch_plan([panel], projects, None, is_album=False)
+                    self.assertEqual(len(batch.steps), 2)
+                    for step in (*single_steps, *batch.steps):
+                        step.run(CancellationToken(), lambda *_: None)
+                        self.assertIs(decode.call_args.kwargs["restore_objects"], restore)
+                        self.assertEqual(decode.call_args.kwargs["adm"], step.targets[0])
+
+                panel.adm.setChecked(False)
+                panel.multichannel_box.setCurrentIndex(panel.multichannel_box.findData("wav"))
+                for project in projects:
+                    panel.plan(PlanContext(project))[0].run(CancellationToken(), lambda *_: None)
+                    self.assertIsNone(decode.call_args.kwargs["adm"])
+                    self.assertFalse(decode.call_args.kwargs["restore_objects"])
+
+            panel.adm.setChecked(True)
+            for info in (
+                AudioInfo(2, 3.0, codec="AC-4 IMS"),
+                AudioInfo(6, 3.0, is_mpegh=True),
+                AudioInfo(6, 3.0, atmos=True, adm_bwf=True),
+                AudioInfo(6, 3.0, atmos=True, is_av3a=True),
+            ):
+                with self.subTest(info=info):
+                    panel.refresh(Project(info=info))
+                    self.assertTrue(panel.restore_objects.isHidden())
+
+            settings.setValue("stem_restore_ajoc", True)
+            restored = StemsPanel(settings)
+            restored.restore()
+            self.assertTrue(restored.restore_objects.isChecked())
+
     def test_batch_planner_and_inspector_dialog(self) -> None:
         win = MainWindow()
         try:
