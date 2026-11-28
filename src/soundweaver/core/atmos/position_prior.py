@@ -8,11 +8,11 @@ excluded by callers and never inferred from proximity to a speaker.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 if TYPE_CHECKING:
     from .obj_restore import RestoreConfig, SlotFeatures
@@ -38,7 +38,7 @@ def _index_intervals(indices: np.ndarray) -> tuple[tuple[int, int], ...]:
         return ()
     edges = np.r_[0, np.flatnonzero(np.diff(indices) > 1) + 1, len(indices)]
     return tuple((int(indices[a]), int(indices[b - 1]) + 1)
-                 for a, b in zip(edges[:-1], edges[1:], strict=True))
+                 for a, b in itertools.pairwise(edges))
 
 
 def collect_position_candidates(
@@ -52,6 +52,8 @@ def collect_position_candidates(
     `confirmed` only marks evidence strong enough to offer to the splitter;
     a stable mix barycenter can also be confirmed until pair evidence rejects it.
     """
+    from scipy.spatial import cKDTree
+
     m, t_len = feats.rms.shape
     radius = cfg.position_radius
     if radius <= 0 or cfg.position_min_duration_s <= 0 or cfg.position_min_dwell_s <= 0:
@@ -107,7 +109,7 @@ def collect_position_candidates(
     for slot in range(m):
         row = np.where(feats.active[slot], labels[slot], -1)
         edges = np.r_[0, np.flatnonzero(row[1:] != row[:-1]) + 1, t_len]
-        for start, end in zip(edges[:-1], edges[1:], strict=True):
+        for start, end in itertools.pairwise(edges):
             if row[start] >= 0 and end - start >= dwell_hops:
                 stable[slot, start:end] = True
 

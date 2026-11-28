@@ -505,7 +505,7 @@ class _Decode:
 
 # Native playback and offline restoration can have different object IDs and trajectories.
 _TRACE_VERSION = 8
-_RESTORED_TRACE_VERSION = 1
+_RESTORED_TRACE_VERSION = 2
 
 
 def _trace_path(source: Path, layout: SpeakerLayout, *, restore_objects: bool) -> Path:

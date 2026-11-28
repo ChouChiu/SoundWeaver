@@ -11,8 +11,13 @@ import numpy as np
 from soundweaver.core.atmos.adm_reader import PreparedADM
 from soundweaver.core.atmos.oamd import Program
 from soundweaver.core.atmos.obj_restore import (
-    RestoreConfig, SlotFeatures, _try_position_split, build_fingerprints,
-    build_trajectory_keys, extract_slot_features, plan_object_restoration,
+    RestoreConfig,
+    SlotFeatures,
+    _try_position_split,
+    build_fingerprints,
+    build_trajectory_keys,
+    extract_slot_features,
+    plan_object_restoration,
     write_restored_adm,
 )
 from soundweaver.core.atmos.position_prior import collect_position_candidates
@@ -89,13 +94,15 @@ class PositionPriorTests(unittest.TestCase):
         f.bark_power[1, :, 5] = 0
         f.bark_power[1, :, 18] = 1
         candidates = collect_position_candidates(f, cfg)
-        unrelated = np.zeros((100, 24)); unrelated[:, 12] = 1
+        unrelated = np.zeros((100, 24))
+        unrelated[:, 12] = 1
         self.assertIsNone(_try_position_split(center, f.active[0], unrelated,
                                              f.rms[0], .01, cfg, candidates))
 
     def test_activity_end_matches_pcm_hop_boundary(self):
         pos = np.tile([.2, .3, .4], (100, 1))
-        active = np.zeros(100, dtype=bool); active[20:40] = True
+        active = np.zeros(100, dtype=bool)
+        active[20:40] = True
         keys = build_trajectory_keys(pos, active, (np.arange(100) + .5) * .01)
         self.assertAlmostEqual(next(k[0] for k in keys if k[5]), .2)
         self.assertAlmostEqual(keys[-1][0], .4)

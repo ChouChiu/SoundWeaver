@@ -28,21 +28,24 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy import ndimage, optimize, signal, sparse
-from scipy.sparse.linalg import spsolve
 
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.speakers import DEFAULT_ATMOS, SpeakerLayout
+from soundweaver.core.speakers import SpeakerLayout
 
-from .adm import AdmFile, _BED_CHANNELS, _BED_SETS, _Track, _bed, pcm24
+from .adm import _BED_CHANNELS, _BED_SETS, AdmFile, _bed, _Track, pcm24
 from .adm_reader import PreparedADM
 from .oamd import Program, Render
 from .position_prior import PositionCandidate, collect_position_candidates
 from .render import object_gains
 from .trace import SILENCE_DB, Key, ObjectPath, ObjectTrace
+
+if TYPE_CHECKING:
+    from scipy import sparse
 
 logger = logging.getLogger(__name__)
 
@@ -586,7 +589,7 @@ def _bridge_and_collect_islands(
         return []
     bridged = active_core.copy()
     idx = np.flatnonzero(active_core)
-    for a, b in zip(idx[:-1], idx[1:], strict=True):
+    for a, b in pairwise(idx):
         if 1 < b - a <= max_gap_hops:
             bridged[a + 1 : b] = True
 
@@ -603,7 +606,7 @@ def _bridge_and_collect_islands(
     quiet_only = active_tail & ~covered
     if np.any(quiet_only):
         q_idx = np.flatnonzero(quiet_only)
-        for a, b in zip(q_idx[:-1], q_idx[1:], strict=True):
+        for a, b in pairwise(q_idx):
             if 1 < b - a <= max_gap_hops and np.all(~covered[a + 1 : b]):
                 quiet_only[a + 1 : b] = True
         qp = np.concatenate([[False], quiet_only, [False]])
@@ -661,6 +664,8 @@ def _fold_transition_stubs(
 
 def segment_slots(feats: SlotFeatures, cfg: RestoreConfig) -> list[_Tracklet]:
     """Split each raw slot at silence gaps, handoffs, teleports, and sustained timbre shifts."""
+    from scipy import ndimage, signal
+
     m, t_len = feats.rms.shape
     if m == 0 or t_len == 0:
         return []
@@ -841,52 +846,22 @@ def segment_slots(feats: SlotFeatures, cfg: RestoreConfig) -> list[_Tracklet]:
                 if do_split_at is not None and do_split_at > split_points[-1]:
                     split_points.append(do_split_at)
             split_points.append(i_end)
-            raw_bounds = list(zip(split_points[:-1], split_points[1:], strict=True))
+            raw_bounds = list(pairwise(split_points))
             folded = _fold_transition_stubs(raw_bounds, p, fp, act_nz, stub_hops=3)
             slot_cores.extend(folded)
 
         if not slot_cores:
             continue
 
-        # Expand each segment outward into any adjacent non-zero tail (up to midpoint
-        # between consecutive segments on this slot) so 100% of slot audio is conserved.
-        n_sc = len(slot_cores)
-        spans: list[tuple[int, int]] = []
-        for idx_sc, (cs, ce) in enumerate(slot_cores):
-            if idx_sc == 0:
-                lo_lim = 0
-                s_exp = cs
-                while s_exp > lo_lim and act_nz[s_exp - 1]:
-                    s_exp -= 1
-            else:
-                prev_ce = slot_cores[idx_sc - 1][1]
-                s_exp = prev_ce if cs <= prev_ce else prev_ce + (cs - prev_ce) // 2
-            if idx_sc + 1 == n_sc:
-                e_exp = ce
-                while e_exp < t_len and act_nz[e_exp]:
-                    e_exp += 1
-            else:
-                next_cs = slot_cores[idx_sc + 1][0]
-                e_exp = ce if next_cs <= ce else ce + (next_cs - ce) // 2
-            # Ensure span encompasses core
-            s_exp = min(s_exp, cs)
-            e_exp = max(e_exp, ce)
-            spans.append((s_exp, e_exp))
-
-        # Partition any residual non-zero regions on this slot to nearest span midpoint
-        # if a huge non-zero gap exceeded max_gap_hops? Already handled by while loops on act_nz!
-        # Wait: ensure consecutive spans on this slot touch seamlessly across non-zero valleys.
-        for idx_sc in range(n_sc - 1):
-            e_prev = spans[idx_sc][1]
-            s_next = spans[idx_sc + 1][0]
-            if np.any(act_nz[e_prev:s_next]):
-                mid = e_prev + (s_next - e_prev) // 2
-                # Find lowest-RMS hop in the valley
-                valley = rms_s[slot_cores[idx_sc][1] : slot_cores[idx_sc + 1][0]]
-                if valley.size > 0:
-                    mid = slot_cores[idx_sc][1] + int(np.argmin(valley))
-                spans[idx_sc] = (spans[idx_sc][0], mid)
-                spans[idx_sc + 1] = (mid, spans[idx_sc + 1][1])
+        # Split the samples between adjacent cores, then drop inactive padding
+        # so a silent gap cannot block a handoff to another slot.
+        cutpoints = [(left[1] + right[0]) // 2 for left, right in pairwise(slot_cores)]
+        spans = []
+        for (cs, ce), lo, hi in zip(slot_cores, [0, *cutpoints], [*cutpoints, t_len], strict=True):
+            nonzero = np.flatnonzero(act_nz[lo:hi])
+            ss = min(cs, lo + int(nonzero[0])) if nonzero.size else cs
+            se = max(ce, lo + int(nonzero[-1]) + 1) if nonzero.size else ce
+            spans.append((ss, se))
 
         for (cs, ce), (ss, se) in zip(slot_cores, spans, strict=True):
             peak_amp = float(np.max(peak_s[ss:se])) if se > ss else 0.0
@@ -996,7 +971,7 @@ def _tracklet_to_chain(tr: _Tracklet) -> _LogicalChain:
 
 
 def _link_cost(chain: _LogicalChain, seg: _Tracklet, dt: float, cfg: RestoreConfig) -> float | None:
-    if seg.core_start + 1 < chain.last_core_end:
+    if seg.span_start < chain.spans[-1].end_hop:
         return None
     gap_s = max(0.0, (seg.core_start - chain.last_core_end) * dt)
     if gap_s > cfg.link_max_gap_s:
@@ -1037,38 +1012,18 @@ def _link_cost(chain: _LogicalChain, seg: _Tracklet, dt: float, cfg: RestoreConf
 
 
 def _append_tracklet(chain: _LogicalChain, tr: _Tracklet, cfg: RestoreConfig) -> None:
-    new_span = RawSpan(
-        raw_slot=tr.raw_slot,
-        start_hop=tr.span_start,
-        end_hop=tr.span_end,
-        pos=tr.pos.copy(),
-        active=tr.active.copy(),
-        split_source=None,
+    chain.spans.append(
+        RawSpan(
+            raw_slot=tr.raw_slot,
+            start_hop=tr.span_start,
+            end_hop=tr.span_end,
+            pos=tr.pos.copy(),
+            active=tr.active.copy(),
+        )
     )
-    prev = chain.spans[-1]
-    if new_span.start_hop < prev.end_hop:
-        mid = (prev.end_hop + new_span.start_hop) // 2
-        cut_prev = max(prev.start_hop + 1, mid)
-        if cut_prev < prev.end_hop:
-            keep = cut_prev - prev.start_hop
-            prev.end_hop = cut_prev
-            prev.pos = prev.pos[:keep]
-            prev.active = prev.active[:keep]
-        if new_span.start_hop < cut_prev:
-            drop = cut_prev - new_span.start_hop
-            new_span.start_hop = cut_prev
-            new_span.pos = new_span.pos[drop:]
-            new_span.active = new_span.active[drop:]
-    if new_span.end_hop > new_span.start_hop:
-        chain.spans.append(new_span)
 
-    prev_cs, prev_ce = chain.core_intervals[-1]
-    cs, ce = tr.core_start, tr.core_end
-    if cs < prev_ce:
-        cs = prev_ce
-    if ce > cs:
-        chain.core_intervals.append((cs, ce))
-    chain.last_core_end = max(chain.last_core_end, tr.core_end)
+    chain.core_intervals.append((tr.core_start, tr.core_end))
+    chain.last_core_end = tr.core_end
 
     w0 = max(chain.total_energy, 1e-12)
     w1 = max(tr.total_energy, 1e-12)
@@ -1089,7 +1044,7 @@ def _append_tracklet(chain: _LogicalChain, tr: _Tracklet, cfg: RestoreConfig) ->
     chain.peak_amp = max(chain.peak_amp, tr.peak_amp)
 
 
-def _intervals_overlap(a: list[tuple[int, int]], b: list[tuple[int, int]], allow_touch: int = 1) -> bool:
+def _intervals_overlap(a: list[tuple[int, int]], b: list[tuple[int, int]], allow_touch: int = 0) -> bool:
     ia = ib = 0
     while ia < len(a) and ib < len(b):
         as0, ae0 = a[ia]
@@ -1115,7 +1070,9 @@ def _top_prototypes(chain: _LogicalChain) -> list[np.ndarray]:
 def _reid_merge_cost(
     a: _LogicalChain, b: _LogicalChain, dt: float, cfg: RestoreConfig
 ) -> float | None:
-    if _intervals_overlap(a.core_intervals, b.core_intervals, allow_touch=1):
+    a_spans = [(span.start_hop, span.end_hop) for span in a.spans]
+    b_spans = [(span.start_hop, span.end_hop) for span in b.spans]
+    if _intervals_overlap(a_spans, b_spans):
         return None
     pa = _top_prototypes(a)
     pb = _top_prototypes(b)
@@ -1150,40 +1107,6 @@ def _reid_merge_cost(
 
 def _merge_chains(a: _LogicalChain, b: _LogicalChain, cfg: RestoreConfig) -> _LogicalChain:
     spans = sorted(a.spans + b.spans, key=lambda s: (s.start_hop, s.end_hop))
-    cleaned: list[RawSpan] = []
-    for sp in spans:
-        if cleaned and sp.start_hop < cleaned[-1].end_hop:
-            prev = cleaned[-1]
-            mid = (prev.end_hop + sp.start_hop) // 2
-            if mid > prev.start_hop:
-                keep = mid - prev.start_hop
-                prev.end_hop = mid
-                prev.pos = prev.pos[:keep]
-                prev.active = prev.active[:keep]
-                if prev.bark is not None:
-                    prev.bark = prev.bark[:keep]
-                if prev.rms is not None:
-                    prev.rms = prev.rms[:keep]
-                if prev.peak is not None:
-                    prev.peak = prev.peak[:keep]
-            else:
-                cleaned.pop()
-            if sp.start_hop < mid:
-                drop = mid - sp.start_hop
-                sp = RawSpan(
-                    sp.raw_slot,
-                    mid,
-                    sp.end_hop,
-                    sp.pos[drop:],
-                    sp.active[drop:],
-                    sp.split_source,
-                    None if sp.bark is None else sp.bark[drop:],
-                    None if sp.rms is None else sp.rms[drop:],
-                    None if sp.peak is None else sp.peak[drop:],
-                )
-        if sp.end_hop > sp.start_hop:
-            cleaned.append(sp)
-
     raw_cores = sorted(a.core_intervals + b.core_intervals)
     cores: list[tuple[int, int]] = []
     for cs, ce in raw_cores:
@@ -1192,7 +1115,7 @@ def _merge_chains(a: _LogicalChain, b: _LogicalChain, cfg: RestoreConfig) -> _Lo
         if ce > cs:
             cores.append((cs, ce))
 
-    first, second = (a, b) if a.first_core_start <= b.first_core_start else (b, a)
+    first = a if a.first_core_start <= b.first_core_start else b
     tail_src = a if a.last_core_end >= b.last_core_end else b
     w0 = max(a.total_energy, 1e-12)
     w1 = max(b.total_energy, 1e-12)
@@ -1204,7 +1127,7 @@ def _merge_chains(a: _LogicalChain, b: _LogicalChain, cfg: RestoreConfig) -> _Lo
     pos_std = float(np.sqrt(max(0.0, var)))
 
     return _LogicalChain(
-        spans=cleaned,
+        spans=spans,
         core_intervals=cores,
         last_core_end=tail_src.last_core_end,
         end_pos=tail_src.end_pos.copy(),
@@ -1260,6 +1183,8 @@ def stitch_tracklets(
     tracklets: list[_Tracklet], dt: float, cfg: RestoreConfig
 ) -> list[_LogicalChain]:
     """Pass 2A Hungarian chaining followed by Pass 2B global non-overlapping Re-ID."""
+    from scipy.optimize import linear_sum_assignment
+
     if not tracklets:
         return []
     ordered = sorted(tracklets, key=lambda tr: (tr.core_start, tr.raw_slot))
@@ -1287,7 +1212,7 @@ def stitch_tracklets(
                 if c is not None:
                     cost_mat[ci, sj] = c
 
-        row_ind, col_ind = optimize.linear_sum_assignment(cost_mat)
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
         matched_segs: set[int] = set()
         for r, c_idx in zip(row_ind, col_ind, strict=True):
             if cost_mat[r, c_idx] < _BIG_COST * 0.5:
@@ -1338,6 +1263,8 @@ def _chain_arrays(
 @lru_cache(maxsize=64)
 def _smoothness_penalty(length: int, l1: float = 0.04, l2: float = 6.0, l3: float = 120.0) -> sparse.csc_matrix:
     """Build sparse 1st+2nd+3rd-order difference Gram matrix S for length `L`."""
+    from scipy import sparse
+
     mat = sparse.eye(length, format="csc", dtype=np.float64) * 1e-6
     if length >= 2 and l1 > 0.0:
         d1 = sparse.diags([-1.0, 1.0], [0, 1], shape=(length - 1, length), format="csc")
@@ -1358,6 +1285,9 @@ def _solve_barycenter_trajectories(
     smooth: sparse.csc_matrix,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Solve coupled sparse barycenter normal equations for `(p1, p2)` of shape `(L, 3)`."""
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+
     length = len(w)
     w1 = w.astype(np.float64)
     w2 = 1.0 - w1
@@ -1688,6 +1618,8 @@ def _try_split_stretch(
     cfg: RestoreConfig,
     candidates: tuple[PositionCandidate, ...] = (),
 ) -> _SplitCandidate | None:
+    from scipy.signal import savgol_filter
+
     anchored = _try_position_split(pos, act, bark, rms, dt, cfg, candidates)
     if anchored is not None:
         return anchored
@@ -1707,7 +1639,7 @@ def _try_split_stretch(
     win = min(max_odd, max(7, round(0.65 / dt) | 1))
     if win >= 5 and max_odd >= 5:
         poly = min(3, win - 2)
-        p_bar = signal.savgol_filter(
+        p_bar = savgol_filter(
             p3_interp, window_length=win, polyorder=poly, axis=0, mode="interp"
         )
     else:
@@ -1821,22 +1753,14 @@ def _stretch_to_chain(
     var = float(np.sum(np.square(p_act - anchor[None, :]) * w_n[:, None]))
     pos_std = float(np.sqrt(max(0.0, var)))
 
-    head_k = min(6, len(act_idx))
     tail_k = min(6, len(act_idx))
-    h_idx = act_idx[:head_k]
     t_idx = act_idx[-tail_k:]
-    start_vel = (
-        ((pos[h_idx[-1]] - pos[h_idx[0]]) / max(1e-6, (h_idx[-1] - h_idx[0]) * dt)).astype(np.float32)
-        if head_k >= 2 and h_idx[-1] > h_idx[0]
-        else np.zeros(3, dtype=np.float32)
-    )
     end_vel = (
         ((pos[t_idx[-1]] - pos[t_idx[0]]) / max(1e-6, (t_idx[-1] - t_idx[0]) * dt)).astype(np.float32)
         if tail_k >= 2 and t_idx[-1] > t_idx[0]
         else np.zeros(3, dtype=np.float32)
     )
 
-    head_feat = _mean_feat_window(fp_slice, active, int(act_idx[0]), min(len(active), int(act_idx[0]) + 8))
     tail_feat = _mean_feat_window(fp_slice, active, max(0, int(act_idx[-1]) - 7), int(act_idx[-1]) + 1)
     mean_feat = _mean_feat_window(fp_slice, active, 0, len(active))
 
@@ -1884,6 +1808,7 @@ def decompose_coclustered_objects(
     candidates: tuple[PositionCandidate, ...] = (),
 ) -> tuple[list[_LogicalChain], int]:
     """Detect and split co-clustered overlapping trajectories into separate objects."""
+
     if not cfg.enable_split or not chains:
         return chains, 0
 
@@ -1932,7 +1857,7 @@ def decompose_coclustered_objects(
             # Find stretches bridging <= 0.5s gaps
             act_bridged = act.copy()
             idx = np.flatnonzero(act)
-            for a, b in zip(idx[:-1], idx[1:], strict=True):
+            for a, b in pairwise(idx):
                 if 1 < b - a <= bridge_hops:
                     act_bridged[a + 1 : b] = True
             padded = np.concatenate([[False], act_bridged, [False]])
@@ -2055,70 +1980,66 @@ def decompose_coclustered_objects(
 # ---------------------------------------------------------------------------
 
 
-def _dp_decimate(
-    points: np.ndarray, times: np.ndarray, i0: int, i1: int, tol: float, keep: list[int]
-) -> None:
-    if i1 <= i0 + 1:
-        return
-    t0, t1 = float(times[i0]), float(times[i1])
-    dt_span = t1 - t0
-    if dt_span <= 1e-12:
-        return
-    p0, p1 = points[i0], points[i1]
-    u = ((times[i0 + 1 : i1] - t0) / dt_span)[:, None]
-    pred = p0[None, :] + (p1 - p0)[None, :] * u
-    errs = np.linalg.norm(points[i0 + 1 : i1] - pred, axis=1)
-    rel = int(np.argmax(errs))
-    if float(errs[rel]) > tol:
-        mid = i0 + 1 + rel
-        _dp_decimate(points, times, i0, mid, tol, keep)
-        keep.append(mid)
-        _dp_decimate(points, times, mid, i1, tol, keep)
+def _trajectory_indices(
+    points: np.ndarray, times: np.ndarray, start: int, end: int, tolerance: float,
+) -> list[int]:
+    """Keep the endpoints and bound the position error of each linear segment."""
+    kept = [start, end]
+    pending = [(start, end)]
+    while pending:
+        lo, hi = pending.pop()
+        if hi - lo <= 1 or times[hi] <= times[lo]:
+            continue
+        fraction = (times[lo + 1 : hi] - times[lo]) / (times[hi] - times[lo])
+        predicted = points[lo] + fraction[:, None] * (points[hi] - points[lo])
+        error = np.sum((points[lo + 1 : hi] - predicted) ** 2, axis=1)
+        farthest = int(np.argmax(error))
+        if error[farthest] > tolerance**2:
+            mid = lo + 1 + farthest
+            kept.append(mid)
+            pending.extend(((lo, mid), (mid, hi)))
+    return sorted(kept)
 
 
 def build_trajectory_keys(
     pos: np.ndarray, active: np.ndarray, times: np.ndarray, tol: float = 0.004
 ) -> list[Key]:
-    """Build compact OAMD/ADM trajectory keys with snap on reactivation and DP decimation."""
-    t_len = len(pos)
-    if t_len == 0:
+    """Encode glides at their start times and snap at PCM activity boundaries."""
+    if not len(pos):
         return [(0.0, 0.0, 0.5, 0.5, 0.0, True)]
 
     keys: list[Key] = []
-    padded = np.concatenate([[False], active, [False]])
+    padded = np.r_[False, active, False]
     starts = np.flatnonzero(~padded[:-1] & padded[1:])
     ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+    for start, end in zip(starts, ends, strict=True):
+        stop = float(0.5 * (times[end - 1] + times[end])) if end < len(pos) else math.inf
+        if stop <= 0:
+            continue
+        onset = max(0.0, float(0.5 * (times[start - 1] + times[start]))) if start else 0.0
+        indices = _trajectory_indices(pos, times, start, end - 1, tol) if end - start > 1 else [start]
+        initial = pos[indices[-1]]
+        glides: list[Key] = []
+        for lo, hi in pairwise(indices):
+            t0, t1 = float(times[lo]), float(times[hi])
+            if t1 <= 0.0:
+                continue
+            if not glides:
+                initial = pos[lo]
+                if t0 < 0.0:
+                    initial = (pos[lo] * t1 - pos[hi] * t0) / (t1 - t0)
+            t0 = max(onset, t0)
+            if t1 > t0 and np.any(pos[hi] != pos[lo]):
+                glides.append((t0, t1 - t0, *(float(v) for v in pos[hi]), True))
+        coordinate = tuple(float(v) for v in initial)
+        if not keys and onset > 0.0:
+            keys.append((0.0, 0.0, *coordinate, False))
+        keys.append((onset, 0.0, *coordinate, True))
+        keys.extend(glides)
+        if end < len(pos):
+            keys.append((stop, 0.0, *(float(v) for v in pos[end - 1]), False))
 
-    if len(starts) == 0:
-        x, y, z = (float(v) for v in pos[0])
-        return [(0.0, 0.0, x, y, z, False)]
-
-    if starts[0] > 0:
-        x, y, z = (float(v) for v in pos[starts[0]])
-        keys.append((0.0, 0.0, x, y, z, False))
-
-    for s, e in zip(starts, ends, strict=True):
-        t_center = float(times[s]) if s else 0.0
-        # Snap at the PCM hop boundary, so a reused track has the new position
-        # as soon as its next fragment starts.
-        t_start = float(0.5 * (times[s - 1] + t_center)) if s else 0.0
-        x0, y0, z0 = (float(v) for v in pos[s])
-        keys.append((max(0.0, t_start), 0.0, x0, y0, z0, True))
-        if e - s > 1:
-            keep = [int(s)]
-            _dp_decimate(pos.astype(np.float64), times, int(s), int(e) - 1, tol, keep)
-            keep.append(int(e) - 1)
-            prev_t = max(0.0, t_center)
-            for k in keep[1:]:
-                tk = max(prev_t, float(times[k]))
-                xk, yk, zk = (float(v) for v in pos[k])
-                keys.append((tk, max(0.0, tk - prev_t), xk, yk, zk, True))
-                prev_t = tk
-        if e < t_len:
-            te = float(0.5 * (times[e - 1] + times[e]))
-            xe, ye, ze = (float(v) for v in pos[e - 1])
-            keys.append((max(0.0, te), 0.0, xe, ye, ze, False))
-    return keys
+    return keys or [(0.0, 0.0, *(float(v) for v in pos[0]), False)]
 
 
 def _pack_quiet_fragments(
@@ -2283,7 +2204,7 @@ def build_restored_trace(
         )
 
     return ObjectTrace(
-        sample_rate=int(round(sr)),
+        sample_rate=round(sr),
         level_start=level_start,
         level_step=level_step,
         duration=total_length / sr,
@@ -2305,6 +2226,8 @@ def separate_stretch_audio(
     bark_templates: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Estimate source spectra from spatial energy shares and apply a soft Wiener mask."""
+    from scipy import ndimage, signal
+
     x = np.asarray(audio_1d, dtype=np.float32)
     n_samples = len(x)
     if not n_samples or not np.any(x):
@@ -2498,7 +2421,7 @@ def write_restored_adm(
     for slot, intervals in raw_spans_by_slot.items():
         intervals.sort()
         cuts: set[int] = set()
-        for a, b in zip(intervals[:-1], intervals[1:], strict=True):
+        for a, b in pairwise(intervals):
             if a[1] == b[0]:
                 cuts.add(a[1])
         cuts_by_slot[slot] = cuts

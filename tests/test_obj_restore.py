@@ -6,26 +6,31 @@ import math
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from soundweaver.core.atmos.adm import AdmFile, _Track
+from soundweaver.core.atmos.adm import AdmFile
 from soundweaver.core.atmos.adm_reader import PreparedADM, is_adm_bwf
 from soundweaver.core.atmos.oamd import Program
 from soundweaver.core.atmos.obj_restore import (
     RestoreConfig,
     SlotFeatures,
     build_fingerprints,
+    build_trajectory_keys,
+    eval_keys_on_grid,
     extract_slot_features,
     plan_object_restoration,
     restore_adm_file,
+    segment_slots,
     separate_stretch_audio,
     write_restored_adm,
 )
+from soundweaver.core.atmos.trace import Key
 from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.speakers import BY_NAME
-from soundweaver.core.atmos.trace import Key
 
 
 def _harmonic_voice(
@@ -62,6 +67,40 @@ def _pos_to_keys(pos_hop: np.ndarray, active_hop: np.ndarray, sr: int, hop: int)
 
 
 class ObjRestoreTests(unittest.TestCase):
+    def test_cross_slot_link_keeps_audio_when_only_tails_overlap(self) -> None:
+        sr, hop, hops = 48000, 512, 80
+        time_s = np.arange(hops * hop) / sr
+        signal = _harmonic_voice(time_s, [(220, 1.0)])
+        audio = np.zeros((2, len(time_s)), dtype=np.float32)
+        audio[0, :45 * hop] = signal[:45 * hop]
+        audio[1, 35 * hop:] = signal[35 * hop:]
+        keys = [[(0.0, 0.0, 0.3, 0.4, 0.5, True)]] * 2
+        cfg = RestoreConfig(enable_split=False)
+        feats = extract_slot_features(audio, keys, sr, cfg)
+        prev, next_ = segment_slots(feats, cfg)
+        tracklets = [replace(prev, core_end=38), replace(next_, core_start=42)]
+
+        with patch("soundweaver.core.atmos.obj_restore.segment_slots", return_value=tracklets):
+            plan = plan_object_restoration(feats, cfg)
+        self.assertEqual(len(plan.objects), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "restored.wav"
+            _, error = write_restored_adm(
+                audio, (), (), (0, 1), plan, Program((), 0, 2), path, sr, len(time_s), cfg,
+            )
+            self.assertLess(error, 1e-7)
+
+    def test_decimated_glide_reaches_positions_on_time_after_trim(self) -> None:
+        times = np.arange(-2, 9, dtype=np.float64) * 0.01
+        pos = np.column_stack((0.4 + times, 0.6 - times, 0.25 + np.abs(times - 0.03)))
+        active = np.ones(len(times), dtype=bool)
+        keys = build_trajectory_keys(pos, active, times, tol=1e-6)
+        self.assertLess(len(keys), int(active.sum()))
+        rendered, is_active = eval_keys_on_grid(keys, times[times >= 0.0])
+        np.testing.assert_allclose(rendered, pos[times >= 0.0], atol=1e-6)
+        self.assertTrue(is_active.all())
+
     def test_nearby_slot_switch_requires_position_and_timbre_change(self) -> None:
         sr, hop = 48000, 512
         n_hops = 200
@@ -317,13 +356,6 @@ class ObjRestoreTests(unittest.TestCase):
         # obj1: R=0.38, z=0.72, low-mid harmonic
         # obj2: R=0.27, z=0.50, bright high-harmonic
         omega = 2.0 * math.pi * 0.35
-        theta_s = omega * t
-        gt_p1_s = np.column_stack(
-            [0.5 + 0.38 * np.cos(theta_s), 0.5 + 0.38 * np.sin(theta_s), np.full_like(t, 0.72)]
-        )
-        gt_p2_s = np.column_stack(
-            [0.5 + 0.27 * np.cos(theta_s), 0.5 + 0.27 * np.sin(theta_s), np.full_like(t, 0.50)]
-        )
 
         # Independently modulated envelopes yielding solo-obj1, solo-obj2, and overlap intervals
         env1 = np.zeros(n_samples, dtype=np.float64)
@@ -521,9 +553,6 @@ class ObjRestoreTests(unittest.TestCase):
                 slot_act_hop[slot, h0:h1] = True
 
             # Slot 14: dual-circle co-clustered pair
-            th_s = 2.0 * math.pi * 0.5 * t
-            p1_s = np.column_stack([0.5 + 0.36 * np.cos(th_s), 0.5 + 0.36 * np.sin(th_s), np.full_like(t, 0.8)])
-            p2_s = np.column_stack([0.5 + 0.24 * np.cos(th_s), 0.5 + 0.24 * np.sin(th_s), np.full_like(t, 0.4)])
             gate = (np.sin(2.0 * math.pi * 2.0 * t) > 0.0)
             c1 = _harmonic_voice(t, [(220, 1.0), (440, 0.6)]) * np.where(gate, 1.0, 0.08).astype(np.float32) * 0.4
             c2 = _harmonic_voice(t, [(2400, 1.0), (4800, 0.6)]) * np.where(gate, 0.08, 1.0).astype(np.float32) * 0.4
@@ -694,6 +723,7 @@ class ObjRestoreTests(unittest.TestCase):
 
     def test_ac4_objects_restore_imports_and_hop_selection(self) -> None:
         import inspect
+
         from soundweaver.core.ac4 import objects as ac4_objects
 
         self.assertTrue(hasattr(ac4_objects, "replace"))
