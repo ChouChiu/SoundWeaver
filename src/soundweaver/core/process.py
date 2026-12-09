@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -14,6 +15,12 @@ _POLL_SECONDS = 0.2
 
 # Keeps a console child such as ffmpeg from opening a window under the windowed Windows build.
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def available_cpu_count() -> int:
+    """Count the CPUs available to this process on Python 3.11 and later."""
+    count = getattr(os, "process_cpu_count", os.cpu_count)
+    return count() or 1
 
 
 def run_streaming(

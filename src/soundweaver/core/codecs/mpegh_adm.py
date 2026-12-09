@@ -148,11 +148,9 @@ class MpeghAdmFile(AdmBwf):
             )
         # The render decides how far along the container each frame runs, and its first
         # frame can be short; the object signals sit on that same timeline already.
-        frames = rendered.shape[1] if rendered is not None else signals.shape[1]
+        span = rendered.shape[1] if rendered is not None else signals.shape[1]
         if self.length:
-            span = min(signals.shape[1], self.length - self.frames_written)
-        else:
-            span = frames
+            span = min(span, self.length - self.frames_written)
         if span <= 0:
             return
         start = self.frames_written / self.sample_rate

@@ -25,6 +25,7 @@ def main() -> int:
     setup_logging()
     set_language("zh_cn")
 
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
     app = QApplication(sys.argv)
@@ -33,14 +34,14 @@ def main() -> int:
 
     fluent.apply_theme(app)
     win = MainWindow()
+    win.stackedWidget.setAnimationEnabled(False)
     win.resize(*size)
     win.show()
     app.processEvents()
     out.mkdir(parents=True, exist_ok=True)
     for key, page in win._routes.items():
         win._go(key)
-        for _ in range(6):
-            app.processEvents()
+        QTest.qWait(300)  # Let the navigation indicator finish its own transition.
         win.grab().save(str(out / f"{key}.png"))
         page.grab().save(str(out / f"{key}-page.png"))
     win.close()

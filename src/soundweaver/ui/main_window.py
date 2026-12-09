@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -18,9 +19,11 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
     QKeySequence,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QHBoxLayout,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +34,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     NavigationItemPosition,
     PushButton,
+    StrongBodyLabel,
     TitleLabel,
 )
 
@@ -41,7 +45,7 @@ from soundweaver.core.project import Project
 from soundweaver.core.runner import Outcome
 from soundweaver.core.sources import kind_of
 from soundweaver.features.batch.panel import BatchPanel
-from soundweaver.features.monitor import MonitorPage
+from soundweaver.features.monitor.panel import MonitorPage
 from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.player_bar import PlayerBar
 from soundweaver.features.source.panel import SourcePanel
@@ -126,6 +130,11 @@ class MainWindow(FluentWindow):
         self.player_bar.expand_requested.connect(lambda: self._go(ROUTE_MONITOR))
         self.player_bar.next_requested.connect(self.monitor_page.play_next)
         self.player_bar.prev_requested.connect(self.monitor_page.play_prev)
+        playlist = self.monitor_page.playlist_list
+        playlist.model().rowsInserted.connect(self._sync_playlist_controls)
+        playlist.model().rowsRemoved.connect(self._sync_playlist_controls)
+        playlist.model().modelReset.connect(self._sync_playlist_controls)
+        self._sync_playlist_controls()
         self.playback_engine.track_finished.connect(self.monitor_page.play_next)
         self.playback_engine.load_failed.connect(self._playback_failed)
 
@@ -150,6 +159,13 @@ class MainWindow(FluentWindow):
         self.stackedWidget.setAnimationEnabled(True)
         self._restoring = False
         self._sources_changed()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if sys.platform != "darwin":
+            # Align the title with the sidebar text in the space above navigation.
+            left = 24
+            self.titleBar.setGeometry(left, 0, self.width() - left, self.titleBar.height())
 
     def _build_actions(self) -> None:
         self._action_keys: list[tuple[Action, str]] = []
@@ -201,8 +217,12 @@ class MainWindow(FluentWindow):
             self.act_batch_files, self.act_batch_folder,
         )
 
+    def _sync_playlist_controls(self) -> None:
+        self.player_bar.set_queue_available(self.monitor_page.playlist_list.count() > 0)
+
     def _single(self, pick):
         def run() -> None:
+            self._go(ROUTE_INPUTS)
             self.mode.setCurrentIndex(SINGLE)
             pick()
 
@@ -334,7 +354,21 @@ class MainWindow(FluentWindow):
 
         self.outputs = OutputList(self.panels)
         self.outputs.itemActivated.connect(self._open_output_settings)
-        outputs = widgets.section(t("inputs.outputs_section"), self.outputs)
+        settings = PushButton(t("inputs.output_settings"))
+        widgets.name_control(settings, t("inputs.output_settings"))
+        settings.setEnabled(False)
+        self.outputs.currentItemChanged.connect(lambda item, _: settings.setEnabled(item is not None))
+        settings.clicked.connect(self._open_selected_output)
+        output_header = QHBoxLayout()
+        output_header.addWidget(StrongBodyLabel(t("inputs.outputs_section")))
+        output_header.addStretch(1)
+        output_header.addWidget(settings)
+        output_body = QVBoxLayout()
+        output_body.setSpacing(widgets.ROW_SPACING)
+        output_body.addLayout(output_header)
+        output_body.addWidget(self.outputs)
+        outputs = widgets.Card()
+        outputs.set_body(output_body)
 
         primary = QWidget()
         input_layout = QVBoxLayout(primary)
@@ -399,10 +433,12 @@ class MainWindow(FluentWindow):
         return self.batch.add(paths)
 
     def _batch_files(self) -> None:
+        self._go(ROUTE_INPUTS)
         self.mode.setCurrentIndex(BATCH)
         self.batch.pick_files()
 
     def _batch_folder(self) -> None:
+        self._go(ROUTE_INPUTS)
         self.mode.setCurrentIndex(BATCH)
         self.batch.pick_folder()
 
@@ -459,6 +495,10 @@ class MainWindow(FluentWindow):
         index = self.outputs.row(item)
         self._go(f"{ROUTE_OUTPUT}{index}")
         self.headers[index].check.indicator.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _open_selected_output(self) -> None:
+        if (item := self.outputs.currentItem()) is not None:
+            self._open_output_settings(item)
 
     def _output_dir(self) -> Path | None:
         if not self._is_batch:

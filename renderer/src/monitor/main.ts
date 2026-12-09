@@ -115,14 +115,22 @@ headRequest.addEventListener("load", () => {
 	scene.remove(activeHead);
 	activeHead = pivot;
 	scene.add(activeHead);
+	markDirty();
 });
 headRequest.send();
 
 // Render on demand: telemetry, camera moves and style changes set the flag, and
 // a paused monitor with a settled camera costs no GPU frames at all.
 let needsRender = true;
+let rafId: number | null = null;
+function scheduleFrame(): void {
+	if (rafId === null) {
+		rafId = requestAnimationFrame(animate);
+	}
+}
 function markDirty(): void {
 	needsRender = true;
+	scheduleFrame();
 }
 
 const camera = createMonitorCamera(renderer, markDirty);
@@ -219,23 +227,30 @@ window.addEventListener("resize", () => camera.handleResize(activeMode, isLogicR
 let lastTs = performance.now();
 const roomEye = new THREE.Vector3();
 function animate(now: number): void {
-	requestAnimationFrame(animate);
+	rafId = null;
 	const dt = Math.min(0.05, (now - lastTs) / 1000);
 	lastTs = now;
-	if (camera.stepAnimation(dt)) markDirty();
-	camera.controls.update();
+	const animatingCam = camera.stepAnimation(dt);
+	if (animatingCam) needsRender = true;
+	const moved = camera.controls.update();
+	if (moved) needsRender = true;
 	if (activeMode === "room") {
 		roomOutline.update(roomGroup.worldToLocal(roomEye.copy(camera.cam.position)), isLogicRoom());
 	}
-	if (objectsLayer.updateSelectionHalo(camera.cam.quaternion)) markDirty();
-	if (!needsRender) return;
-	needsRender = false;
-	objectsLayer.positionLabels(camera.cam.quaternion, activeMode);
-	renderer.render(scene, camera.cam);
+	if (needsRender) {
+		needsRender = false;
+		objectsLayer.updateSelectionHalo(camera.cam.quaternion);
+		objectsLayer.positionLabels(camera.cam.quaternion, activeMode);
+		renderer.render(scene, camera.cam);
+	}
+	if (animatingCam || moved || needsRender) {
+		scheduleFrame();
+	}
 }
-requestAnimationFrame(animate);
 
 syncRoomStyle();
+markDirty();
+void renderer.compileAsync(scene, camera.cam).then(markDirty).catch(() => {});
 
 window.liveMonitor = {
 	setSpeakers,

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QHBoxLayout, QWidget
 from qfluentwidgets import CaptionLabel, ToggleButton, isDarkTheme, setCustomStyleSheet, themeColor
 
 from soundweaver.core.i18n import t
-from soundweaver.core.playback_mix import SILENCE_DB
+from soundweaver.features.monitor.mix import SILENCE_DB
 from soundweaver.ui import fluent, widgets
 
 SELECTED_OBJECT_COLOR = "#e0fbff"

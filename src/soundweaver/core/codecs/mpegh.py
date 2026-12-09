@@ -419,6 +419,7 @@ def _decode_worker(
                 rate,
                 span,
                 timelines.objects,
+                bed=layout.speakers,
                 positions=timelines.positions,
                 sizes=timelines.sizes,
             )
@@ -455,8 +456,11 @@ def _decode_worker(
         if writer is not None:
             if writer.clipped:
                 logger.warning("adm: %d samples clipped at full scale", writer.clipped)
+            written = writer.frames_written
             writer.close()
             writer = None
+            if on_adm_chunk is not None and written > published:
+                on_adm_chunk(adm, written)
         if not pcm:
             return None
         if not frames:

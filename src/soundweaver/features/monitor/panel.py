@@ -9,7 +9,6 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QListWidgetItem,
     QSplitter,
@@ -31,18 +30,18 @@ from qfluentwidgets import (
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.codecs import mpegh
 from soundweaver.core.i18n import t
-from soundweaver.core.playback_mix import SILENCE_DB, ObjectSnapshot
 from soundweaver.core.renderer import RENDERER_DIR
 from soundweaver.core.sources import AUDIO_SUFFIXES, is_audio
 from soundweaver.core.speakers import LAYOUTS, atmos_layout
 from soundweaver.core.ttml import parse_ttml_lines
-from soundweaver.features.monitor.meters import MeterRow, object_color
+from soundweaver.features.monitor.meters_panel import MetersPanel
+from soundweaver.features.monitor.mix import ObjectSnapshot
 from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist import PlaylistView
 from soundweaver.features.monitor.room_canvas import Room3DCanvas
 from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers
 from soundweaver.ui import fluent, widgets
-from soundweaver.ui.scrolling import DirectListWidget, DirectScrollArea
+from soundweaver.ui.background import Latest
 
 _MONITOR_PAGE = RENDERER_DIR / "dist" / "monitor.html"
 
@@ -96,12 +95,11 @@ class MonitorPage(QWidget):
         self._settings = QSettings()
         self.setAcceptDrops(True)
         self._lyrics: list[tuple[float, float, str]] = []
+        self._lyrics_job = Latest(self)
         self._lyric_index = 0
-        self._meter_mode = "channels"
-        self._meter_rows: list[MeterRow] = []
-        self._object_ids: tuple[int, ...] = ()
         self._selected_object: int | None = None
         self._telemetry: tuple[list[float], list[ObjectSnapshot]] = ([], [])
+        self._telemetry_dirty = False
         self._canvas_pending = False
 
         root = QVBoxLayout(self)
@@ -122,8 +120,20 @@ class MonitorPage(QWidget):
         self.engine.meters_updated.connect(self._on_meters)
         self.engine.position_changed.connect(self._on_position)
         self.engine.track_loaded.connect(self._on_track_loaded)
+        self.engine.track_loading.connect(self._on_track_loading)
         self.engine.track_cleared.connect(self._on_track_cleared)
-        self._rebuild_meters()
+        self.meters_panel.rebuild(self.engine.active_channels)
+
+    @property
+    def _meter_mode(self) -> str:
+        return self.meters_panel.mode
+
+    @property
+    def _meter_rows(self):
+        return self.meters_panel.rows
+
+    def _set_meter_mode(self, mode: str) -> None:
+        self.meters_panel.set_mode(mode)
 
     def _build_header(self) -> QWidget:
         view_controls = QWidget()
@@ -207,8 +217,9 @@ class MonitorPage(QWidget):
         pl_lay.addLayout(pl_btns)
         pl_lay.addWidget(self.playlist_list, 1)
 
-        self.lyrics_list = DirectListWidget(left_stack, transparent=True)
+        self.lyrics_list = widgets.HintList(t("monitor.lyrics_empty"), left_stack, transparent=True)
         self.lyrics_list.setAccessibleName(t("monitor.lyrics"))
+        self.lyrics_list.setAccessibleDescription(self.lyrics_list.empty_text)
         left_stack.addWidget(pl_page)
         left_stack.addWidget(self.lyrics_list)
         left_tabs.add_choice("playlist", t("monitor.playlist"), lambda: left_stack.setCurrentIndex(0))
@@ -276,43 +287,25 @@ class MonitorPage(QWidget):
         self._sync_speakers()
         return center
 
-    def _build_meters_card(self, splitter: QSplitter) -> SimpleCardWidget:
-        right = SimpleCardWidget(splitter)
-        right.setMinimumWidth(280)
-        r_lay = QVBoxLayout(right)
-        r_lay.setContentsMargins(12, 12, 12, 12)
-        r_lay.setSpacing(widgets.ROW_SPACING)
-        r_hdr = QHBoxLayout()
-        r_hdr.setSpacing(6)
-        m_tabs = widgets.SegmentedChoice(right)
-        m_tabs.add_choice("channels", t("monitor.channels"), lambda: self._set_meter_mode("channels"))
-        m_tabs.add_choice("objects", t("monitor.objects"), lambda: self._set_meter_mode("objects"))
-        m_tabs.setCurrentItem(self._meter_mode)
-        btn_clear_ms = ToolButton(fluent.icon("edit-clear"), right)
-        widgets.name_control(btn_clear_ms, t("monitor.clear_ms"))
-        btn_clear_ms.clicked.connect(self.engine.clear_ms)
-        r_hdr.addWidget(m_tabs, 1)
-        r_hdr.addWidget(btn_clear_ms)
-        r_lay.addLayout(r_hdr)
-
-        scroll = DirectScrollArea(right)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidgetResizable(True)
-        self._meter_container = QWidget(scroll)
-        self._meter_layout = QVBoxLayout(self._meter_container)
-        self._meter_layout.setContentsMargins(2, 4, 2, 4)
-        self._meter_layout.setSpacing(4)
-        self._empty_objects = widgets.hint_label(t("monitor.no_objects"))
-        self._meter_layout.addWidget(self._empty_objects)
-        self._meter_layout.addStretch(1)
-        scroll.setWidget(self._meter_container)
-        scroll.enableTransparentBackground()
-        r_lay.addWidget(scroll, 1)
-        return right
+    def _build_meters_card(self, splitter: QSplitter) -> MetersPanel:
+        panel = self.meters_panel = MetersPanel(splitter)
+        panel.bind_state_sources(
+            self.engine.active_channels, self.engine.channel_ms, self.engine.object_ms
+        )
+        panel.object_selected.connect(self._on_object_selected)
+        panel.mute_channel.connect(self.engine.toggle_channel_mute)
+        panel.solo_channel.connect(self.engine.toggle_channel_solo)
+        panel.mute_object.connect(self.engine.toggle_object_mute)
+        panel.solo_object.connect(self.engine.toggle_object_solo)
+        panel.clear_ms_requested.connect(self.engine.clear_ms)
+        return panel
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._ensure_canvas()
+        if self._telemetry_dirty:
+            self._telemetry_dirty = False
+            self._apply_telemetry()
 
     def _ensure_canvas(self) -> None:
         if not self._canvas_pending:
@@ -425,98 +418,35 @@ class MonitorPage(QWidget):
     def _on_layout_changed(self) -> None:
         self.engine.set_layout(atmos_layout(self.layout_box.currentData()))
         self._sync_speakers()
-        self._rebuild_meters()
+        self.meters_panel.rebuild(self.engine.active_channels)
 
     def _on_cicp_changed(self) -> None:
         self.engine.set_cicp(self.cicp_box.currentData())
         self._sync_speakers()
-        self._rebuild_meters()
+        self.meters_panel.rebuild(self.engine.active_channels)
 
-    def _set_meter_mode(self, mode: str) -> None:
-        self._meter_mode = mode
-        self._rebuild_meters()
-
-    def _rebuild_meters(self) -> None:
-        for row in self._meter_rows:
-            self._meter_layout.removeWidget(row)
-            row.deleteLater()
-        self._meter_rows.clear()
-        objects = self._meter_mode == "objects"
-        if objects:
-            entries = (
-                (index, t("monitor.object_name", number=index + 1)) for index in self._object_ids
-            )
-        else:
-            entries = enumerate(self.engine.active_channels)
-        self._empty_objects.setVisible(objects and not self._object_ids)
-        for index, label in entries:
-            color = object_color(index) if objects else None
-            row = MeterRow(index, label, color, is_object=objects, parent=self._meter_container)
-            if objects:
-                row.object_clicked.connect(self._toggle_object_selection)
-                row.mute_clicked.connect(self.engine.toggle_object_mute)
-                row.solo_clicked.connect(self.engine.toggle_object_solo)
-                row.set_selected(index == self._selected_object)
-            else:
-                row.mute_clicked.connect(self.engine.toggle_channel_mute)
-                row.solo_clicked.connect(self.engine.toggle_channel_solo)
-            self._meter_layout.insertWidget(self._meter_layout.count() - 1, row)
-            self._meter_rows.append(row)
-        self._update_meter_rows()
-
-    def _toggle_object_selection(self, index: int) -> None:
-        self._set_selected_object(None if index == self._selected_object else index)
-
-    def _set_selected_object(self, index: int | None) -> None:
+    def _on_object_selected(self, index: int | None) -> None:
         self._selected_object = index
         self.canvas_3d.set_selected_object(index)
-        if self._meter_mode == "objects":
-            for row in self._meter_rows:
-                row.set_selected(row.index == index)
 
     def _reset_objects(self, count: int = 0) -> None:
         self._telemetry = ([], [])
-        self._object_ids = tuple(range(count))
-        self._set_selected_object(None)
+        self._selected_object = None
+        self.meters_panel.reset_objects(count, self.engine.active_channels)
         self.canvas_3d.update_telemetry(*self._telemetry)
-        self._rebuild_meters()
 
     def _on_meters(self, ch_dbs: list[float], objs: list[ObjectSnapshot]) -> None:
         self._telemetry = (ch_dbs, objs)
-        self.canvas_3d.update_telemetry(ch_dbs, objs)
-        ids = self._object_ids
-        if objs:
-            ids = tuple(sorted(obj.index for obj in objs))
-        objects_changed = ids != self._object_ids
-        self._object_ids = ids
-        if self._selected_object is not None and self._selected_object not in ids:
-            self._set_selected_object(None)
-        if self._meter_mode == "objects":
-            rebuild = objects_changed
-        else:
-            rebuild = len(self._meter_rows) != len(self.engine.active_channels)
-        if rebuild:
-            self._rebuild_meters()
-        else:
-            self._update_meter_rows()
+        if self.window().isVisible() and not self.isVisible():
+            self._telemetry_dirty = True
+            return
+        self._telemetry_dirty = False
+        self._apply_telemetry()
 
-    def _update_meter_rows(self) -> None:
+    def _apply_telemetry(self) -> None:
         ch_dbs, objs = self._telemetry
-        if self._meter_mode == "objects":
-            states = {obj.index: obj for obj in objs}
-            muted, soloed = self.engine.object_ms()
-            for row in self._meter_rows:
-                index = row.index
-                if obj := states.get(index):
-                    row.set_state(obj.level_db, index in muted, index in soloed, (obj.x, obj.y))
-                else:
-                    row.set_state(SILENCE_DB, index in muted, index in soloed)
-        else:
-            muted, soloed = self.engine.channel_ms()
-            for row in self._meter_rows:
-                index = row.index
-                db = ch_dbs[index] if index < len(ch_dbs) else SILENCE_DB
-                row.set_state(db, index in muted, index in soloed)
+        self.canvas_3d.update_telemetry(ch_dbs, objs)
+        self.meters_panel.update_telemetry(self.engine.active_channels, ch_dbs, objs)
 
     def _on_track_loaded(self, path: Path, info: AudioInfo) -> None:
         target_mode = "spherical" if info.is_mpegh else "room"
@@ -525,14 +455,17 @@ class MonitorPage(QWidget):
             self.mode_box.setCurrentIndex(mode_idx)
         self._reset_objects(info.object_count)
 
-        self.lyrics_list.clear()
-        self._lyrics = []
-        self._lyric_index = 0
-        ttml = path.with_suffix(".ttml")
-        if ttml.is_file():
-            self._lyrics = parse_ttml_lines(ttml)
-            for _b, _e, text in self._lyrics:
-                self.lyrics_list.addItem(text)
+        self._lyrics_job.run(lambda: parse_ttml_lines(path.with_suffix(".ttml")), self._show_lyrics)
+
+    def _show_lyrics(self, lines: object) -> None:
+        if isinstance(lines, list):
+            self._lyrics = lines
+            self.lyrics_list.addItems([text for _, _, text in lines])
+            self.lyrics_list.setAccessibleDescription("" if lines else self.lyrics_list.empty_text)
+            self._on_position(self.engine.position)
+
+    def _on_track_loading(self, _path: Path) -> None:
+        self._on_track_cleared()
 
     def _on_position(self, sec: float) -> None:
         lyrics = self._lyrics
@@ -621,7 +554,9 @@ class MonitorPage(QWidget):
         self.engine.unload()
 
     def _on_track_cleared(self) -> None:
+        self._lyrics_job.cancel()
         self.lyrics_list.clear()
+        self.lyrics_list.setAccessibleDescription(self.lyrics_list.empty_text)
         self._lyrics = []
         self._lyric_index = 0
         self._reset_objects()

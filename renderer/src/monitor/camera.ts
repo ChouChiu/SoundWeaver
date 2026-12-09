@@ -129,6 +129,7 @@ export function createMonitorCamera(
 			endUp: target.up,
 			t: 0,
 		};
+		markDirty();
 	}
 
 	function syncViewDistance(
@@ -143,6 +144,7 @@ export function createMonitorCamera(
 				viewDistance(mode, isLogic, direction, up)
 				/ viewDistance(previousMode, previousLogic, direction, up),
 		);
+		markDirty();
 	}
 
 	function stepAnimation(dt: number): boolean {

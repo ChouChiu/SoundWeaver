@@ -70,9 +70,9 @@ def _inline_pool(_stretches: int):
     yield parallel._Inline()
 
 
-class AjoicRenderTest(unittest.TestCase):
+class AjocRenderTest(unittest.TestCase):
     def _render(self, tmp: Path, playback: bool):
-        """`render_objects` over four stub frames.
+        """`render_objects` over six stub frames.
 
         Returns the publish events as (metadata taken, axml size, frames), the
         reader opened at the first publish, the tracer, and the master path.
@@ -109,7 +109,7 @@ class AjoicRenderTest(unittest.TestCase):
             patch("soundweaver.core.ac4.parallel.read_toc", lambda _f: _StubToc()),
             patch(
                 "soundweaver.core.ac4.parallel.plan",
-                lambda _f: [parallel.Stretch(0, 0, 2), parallel.Stretch(2, 2, 4),
+                lambda _f, **_kwargs: [parallel.Stretch(0, 0, 2), parallel.Stretch(2, 2, 4),
                             parallel.Stretch(4, 4, _TOTAL)],
             ),
             patch("soundweaver.core.ac4.parallel.worker_pool", _inline_pool),
@@ -126,20 +126,19 @@ class AjoicRenderTest(unittest.TestCase):
         return events, reader, tracer, adm
 
     def test_playback_publishes_before_the_parse_finishes(self) -> None:
-        """Chunk 0 ships with the first two stretches' metadata only, and the reader grows."""
+        """The first stretch ships on its own, then worker PCM is appended in order."""
         with tempfile.TemporaryDirectory() as tmp:
             events, reader, _tracer, _adm = self._render(Path(tmp), playback=True)
-            # every publish went out before the third stretch's parse was taken
-            self.assertEqual([taken for taken, _, _ in events], [4, 4, 4, 4, 4])
+            self.assertEqual([taken for taken, _, _ in events], [2, 4, 4, 6])
             self.assertEqual(
                 [frames for _, _, frames in events],
-                [_FRAME, 2 * _FRAME, 3 * _FRAME, 4 * _FRAME, 6 * _FRAME],
+                [_FRAME, 2 * _FRAME, 4 * _FRAME, 6 * _FRAME],
             )
             adm = reader[0]
             try:
                 # the published file already spans the track, with the timeline so far
                 self.assertEqual(adm.frame_count, 6 * _FRAME)
-                self.assertEqual(len(adm.tracks[0].blocks), 4)
+                self.assertEqual(len(adm.tracks[0].blocks), 2)
                 time.sleep(0.11)  # past the reader's probe interval
                 self.assertTrue(adm.refresh())  # the final axml landed during the run
                 self.assertEqual(len(adm.tracks[0].blocks), 6)

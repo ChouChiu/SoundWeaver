@@ -11,7 +11,7 @@ import os
 import tempfile
 from collections.abc import Callable
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -25,10 +25,9 @@ from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.codecs import av3a, mpegh
 from soundweaver.core.codecs.native import NativePcmStream
 from soundweaver.core.paths import work_root
-from soundweaver.core.pcm import SOUNDFILE_SUFFIXES, AudioData
-from soundweaver.core.playback_buffer import AdmReadAhead, PlaybackBuffer
-from soundweaver.core.playback_mix import cicp_fold_matrix
+from soundweaver.core.pcm import SOUNDFILE_SUFFIXES
 from soundweaver.core.speakers import SpeakerLayout
+from soundweaver.features.monitor.buffer import AdmReadAhead, DirectSoundFileBuffer, PlaybackBuffer
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,16 +41,14 @@ class PlaybackSource:
     info: AudioInfo
     channels: tuple[str, ...]
     resources: ExitStack
-    audio: AudioData | None = None
-    mpegh_matrix: np.ndarray | None = None
     adm: PreparedADM | None = None
     vvm1: av3a.Vvm1Reader | None = None
-    buffer: PlaybackBuffer | None = None
+    buffer: PlaybackBuffer | DirectSoundFileBuffer | None = None
     adm_progress: AdmReadAhead | None = None
     vvm1_path: Path | None = None
 
     @property
-    def progress(self) -> PlaybackBuffer | AdmReadAhead | None:
+    def progress(self) -> PlaybackBuffer | DirectSoundFileBuffer | AdmReadAhead | None:
         return self.buffer or self.adm_progress
 
     def request(self, frame: int) -> None:
@@ -63,7 +60,6 @@ class PlaybackSource:
     def close(self) -> None:
         if self.buffer is not None:
             self.buffer.close()
-        self.audio = None
         self.resources.close()
         if self.vvm1 is not None:
             self.vvm1.close()
@@ -73,19 +69,16 @@ class PlaybackSource:
             self.adm_progress = None
 
 
-def _open_pcm(path: Path, info: AudioInfo, token: CancellationToken, decoder: ExitStack):
-    if path.suffix.lower() in SOUNDFILE_SUFFIXES:
-        try:
-            wav = decoder.enter_context(sf.SoundFile(path))
-        except sf.LibsndfileError:
-            pass
-        else:
-            return (
-                wav.samplerate,
-                wav.channels,
-                lambda count: wav.read(count, dtype="float32", always_2d=True),
-            )
+def _open_soundfile(path: Path, decoder: ExitStack) -> sf.SoundFile | None:
+    if path.suffix.lower() not in SOUNDFILE_SUFFIXES:
+        return None
+    try:
+        return decoder.enter_context(sf.SoundFile(path))
+    except sf.LibsndfileError:
+        return None
 
+
+def _open_pcm(path: Path, info: AudioInfo, token: CancellationToken, decoder: ExitStack):
     rate, channels = info.sample_rate, info.channels
     if rate <= 0 or channels <= 0:
         raise ffmpeg.FFmpegError("The source audio has no usable PCM format.")
@@ -111,45 +104,21 @@ def _open_pcm(path: Path, info: AudioInfo, token: CancellationToken, decoder: Ex
     return rate, channels, stream.read_frames
 
 
+def _channel_names(info: AudioInfo, channels: int) -> tuple[str, ...]:
+    if info.speakers:
+        return info.speakers.channels
+    return tuple(f"Ch {i + 1}" for i in range(channels))
+
+
 def _prepare_buffer(
     path: Path,
-    options: PlaybackOptions,
     token: CancellationToken,
     source: PlaybackSource,
     start_at: float,
 ) -> None:
     info = source.info
-    stereo = False
     with ExitStack() as decoder:
-        if info.is_mpegh:
-            layout = mpegh.cicp_layout(options.cicp)
-            pcm = decoder.enter_context(
-                closing(mpegh.stream_mpegh(path, cicp=layout.index, token=token))
-            )
-            rate, channels = pcm.sample_rate, pcm.channels
-            source.channels = layout.channel_names[:channels]
-            source.mpegh_matrix = cicp_fold_matrix(layout, channels)
-            read = pcm.read_frames
-            if layout.index != 2 and channels > 1:
-                listen = decoder.enter_context(
-                    closing(mpegh.stream_mpegh(path, cicp=2, token=token))
-                )
-                if listen.sample_rate != rate or listen.channels != 2:
-                    raise mpegh.MpeghError(
-                        "The stereo renderer returned an incompatible PCM format."
-                    )
-
-                def read(count: int) -> np.ndarray:
-                    block = pcm.read_frames(count)
-                    alternate = listen.read_frames(count)
-                    if len(block) != len(alternate):
-                        raise mpegh.MpeghError(
-                            "The speaker and stereo renders have different lengths."
-                        )
-                    return np.column_stack((block, alternate))
-
-                stereo = True
-        elif info.is_av3a:
+        if info.is_av3a:
             tmp = Path(source.resources.enter_context(tempfile.TemporaryDirectory(dir=work_root())))
             source.vvm1_path = tmp / "timeline.vvm1"
             pcm = decoder.enter_context(
@@ -170,28 +139,31 @@ def _prepare_buffer(
                 cached = playback_from_cache(path, token)
                 if cached is not None:
                     ac4_info, wav = cached
-                    wav = decoder.enter_context(closing(wav))
-                    rate, channels = ac4_info.sample_rate, len(ac4_info.channels)
+                    decoder.enter_context(closing(wav))
+                    source.channels = _channel_names(info, len(ac4_info.channels))
+                    direct = DirectSoundFileBuffer(wav, decoder.pop_all())
+                    direct.start(start_at)
+                    source.buffer = direct
+                    return
+                ac4_info, blocks = playback_blocks(path, token)
+                decoder.callback(blocks.close)
+                rate, channels = ac4_info.sample_rate, len(ac4_info.channels)
+                empty = np.empty((0, channels), dtype=np.float32)
 
-                    def read(count: int, _wav=wav) -> np.ndarray:
-                        return _wav.read(count, dtype="float32", always_2d=True)
-                else:
-                    ac4_info, blocks = playback_blocks(path, token)
-                    decoder.callback(blocks.close)
-                    rate, channels = ac4_info.sample_rate, len(ac4_info.channels)
-                    empty = np.empty((0, channels), dtype=np.float32)
-
-                    def read(_count: int) -> np.ndarray:
-                        return next(blocks, empty)
+                def read(_count: int) -> np.ndarray:
+                    return next(blocks, empty)
             else:
+                wav = _open_soundfile(path, decoder)
+                if wav is not None:
+                    source.channels = _channel_names(info, wav.channels)
+                    direct = DirectSoundFileBuffer(wav, decoder.pop_all())
+                    direct.start(start_at)
+                    source.buffer = direct
+                    return
                 rate, channels, read = _open_pcm(path, info, token, decoder)
-            source.channels = (
-                info.speakers.channels
-                if info.speakers
-                else tuple(f"Ch {i + 1}" for i in range(channels))
-            )
+            source.channels = _channel_names(info, channels)
 
-        buffer = PlaybackBuffer(rate, channels, stereo, read, token, decoder.pop_all())
+        buffer = PlaybackBuffer(rate, channels, read, token, decoder.pop_all())
         buffer.start(start_at)
         source.buffer = buffer
         if source.vvm1_path is not None:
@@ -213,7 +185,7 @@ def prepare_playback(
         source = PlaybackSource(info, options.layout.channels, resources)
         try:
             if info.is_av3a or (not info.atmos and not info.is_mpegh):
-                _prepare_buffer(path, options, token, source, start_at)
+                _prepare_buffer(path, token, source, start_at)
             else:
                 adm_path = path
                 if not is_adm_bwf(path):
@@ -221,8 +193,10 @@ def prepare_playback(
                     source.adm_progress = progress
                     # 360RA decodes to an ADM master so the objects play and meter like
                     # Atmos ones; its own streams carry the objects the master needs.
-                    length = round(info.duration * info.sample_rate) or None if info.duration else None
                     if info.is_mpegh:
+                        # Raw MHAS has no container duration. Its metadata pass counts samples.
+                        raw = path.suffix.lower() in mpegh.MPEGH_SUFFIXES
+                        length = None if raw else round(info.duration * info.sample_rate) or None
 
                         def decode(target: Path, publish: Callable[[Path, int], None]) -> None:
                             mpegh.decode_mpegh(
@@ -240,6 +214,8 @@ def prepare_playback(
                     adm_path = progress.start(decode)
                 source.adm = PreparedADM(adm_path)
                 resources.callback(source.adm.close)
+                if info.is_mpegh:
+                    source.info = replace(info, duration=source.adm.frame_count / source.adm.sample_rate)
             token.raise_if_cancelled()
         except BaseException:
             source.close()

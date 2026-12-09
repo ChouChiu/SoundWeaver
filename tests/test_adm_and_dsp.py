@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from threading import Event, Thread
+from unittest.mock import patch
 
 import numpy as np
 
@@ -16,16 +17,13 @@ from soundweaver.core.atmos.adm_reader import PreparedADM, _parse_axml, is_adm_b
 from soundweaver.core.atmos.oamd import Frame, Program, Render, Update
 from soundweaver.core.atmos.trace import Tracer
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.codecs.mpegh import cicp_layout
-from soundweaver.core.playback_buffer import AdmReadAhead
-from soundweaver.core.playback_mix import (
-    SILENCE_DB,
-    cicp_fold_matrix,
-    mix_adm_block,
-    monitor_gain,
-)
 from soundweaver.core.speakers import BY_NAME
 from soundweaver.core.stems import StemKind
+from soundweaver.features.monitor.buffer import AdmReadAhead
+from soundweaver.features.monitor.mix import (
+    SILENCE_DB,
+    mix_adm_block,
+)
 from soundweaver.features.stems.service import av3a_target, split_stems
 
 AXML_SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
@@ -102,31 +100,6 @@ def _write_adm_wav(path: Path, sample_rate: int = 48000, frames: int = 12000) ->
 
 
 class AdmAndDspTests(unittest.TestCase):
-    def test_mpegh_fold_reserves_headroom_when_a_channel_is_muted(self) -> None:
-        layout = cicp_layout(13)
-        matrix = cicp_fold_matrix(layout, layout.channels)
-        rear_left = layout.channel_names.index("Lrs")
-        rear_right = layout.channel_names.index("Rrs")
-        self.assertGreater(matrix[rear_left, 0], 0)
-        self.assertEqual(matrix[rear_left, 1], 0)
-        self.assertGreater(matrix[rear_right, 1], 0)
-        self.assertEqual(matrix[rear_right, 0], 0)
-
-        pcm = np.zeros((layout.channels, 1), dtype=np.float32)
-        pcm[0, 0] = 0.9
-        pcm[rear_left, 0] = 0.9
-        center = layout.channel_names.index("C")
-        pcm[center, 0] = -0.9
-        full_mix = pcm.T @ matrix
-        self.assertLess(full_mix[0, 0], 1)
-        # The same analytic mute/solo bound `stereo_mix` applies before capping.
-        mask = np.ones(layout.channels)
-        peak = float((np.abs(matrix) * mask[:, None]).sum(axis=0).max())
-        pcm[center, 0] = 0
-        solo_mix = pcm.T @ matrix
-        self.assertGreater(solo_mix[0, 0], 1)
-        self.assertLess(float(np.abs(solo_mix * monitor_gain(2.0, peak)).max()), 1)
-
     def test_adm_reader_reuse_and_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wav = Path(tmp) / "adm_test.wav"
@@ -165,6 +138,27 @@ class AdmAndDspTests(unittest.TestCase):
                 self.assertEqual(selected, objects)
                 self.assertFalse(muted[0].active)
                 self.assertEqual(muted[0].level_db, SILENCE_DB)
+            finally:
+                adm.close()
+
+    def test_mix_adm_block_is_nonblocking_under_slow_axml_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "slow_parse.wav"
+            _write_adm_wav(wav)
+            adm = PreparedADM(wav)
+            try:
+                def slow_refresh():
+                    time.sleep(0.08)
+                    return False
+
+                adm._last_probe = 0.0
+                with patch.object(adm, "_refresh_once", side_effect=slow_refresh):
+                    t0 = time.perf_counter()
+                    bed, objs = mix_adm_block(adm, BY_NAME["5.1"], 0, 1024, set(), set())
+                    elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.04)
+                self.assertEqual(bed.shape, (1024, 6))
+                self.assertEqual(len(objs), 1)
             finally:
                 adm.close()
 

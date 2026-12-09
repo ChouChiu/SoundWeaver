@@ -35,7 +35,10 @@ export interface AmllRender {
 	settle(): void;
 }
 
-export type BackgroundKind = "mesh" | "isolation" | "solid" | "none";
+export type BackgroundKind = "mesh" | "isolation" | "titanium" | "solid" | "none";
+export type PaletteAlgorithm = "auto" | "kmeans" | "octtree";
+export type VerticalCoverLayout = "auto" | "force-normal" | "force-immersive";
+export type MaskObsceneMode = "" | "full-mask" | "partial-mask";
 export type ControlsKind = "controls" | "fft" | "none";
 export type LyricSize = "tiny" | "extra-small" | "small" | "medium" | "large" | "extra-large" | "huge";
 
@@ -46,7 +49,7 @@ export type LyricSize = "tiny" | "extra-small" | "small" | "medium" | "large" | 
  */
 export interface PlayerOptions {
 	background: BackgroundKind;
-	// mesh / isolation flow speed, 1 is AMLL's default
+	// mesh / isolation / titanium flow speed, 1 is AMLL's default
 	flowSpeed: number;
 	// background canvas resolution relative to the frame
 	renderScale: number;
@@ -56,6 +59,12 @@ export interface PlayerOptions {
 	seed: number;
 	// isolation only: brightness waves
 	lightWave: boolean;
+	// isolation / titanium: cover palette extraction algorithm
+	paletteAlgorithm: PaletteAlgorithm;
+	// portrait layout without lyrics: cover display style
+	verticalCover: VerticalCoverLayout;
+	// obscene word masking mode
+	maskObscene: MaskObsceneMode;
 	fontFamily: string;
 	fontWeight: number;
 	// em

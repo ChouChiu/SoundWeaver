@@ -10,8 +10,8 @@ from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QWidget
 
-from soundweaver.core.playback_mix import ObjectSnapshot
 from soundweaver.core.renderer import RENDERER_DIR
+from soundweaver.features.monitor.mix import ObjectSnapshot
 from soundweaver.features.monitor.speakers import MonitorSpeaker
 
 MONITOR_PAGE = RENDERER_DIR / "dist" / "monitor.html"

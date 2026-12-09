@@ -14,9 +14,10 @@ from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.cancel import CancellationToken, ProcessingCancelled
 from soundweaver.core.codecs import mpegh
-from soundweaver.core.playback_buffer import START_SECONDS
-from soundweaver.core.playback_mix import (
-    SILENCE_DB,
+from soundweaver.core.i18n import t
+from soundweaver.core.speakers import DEFAULT_ATMOS, SpeakerLayout
+from soundweaver.features.monitor.buffer import START_SECONDS
+from soundweaver.features.monitor.mix import (
     ObjectSnapshot,
     channel_mask,
     fold_matrix,
@@ -25,10 +26,7 @@ from soundweaver.core.playback_mix import (
     stereo_mix,
     vivid_snapshots,
 )
-from soundweaver.core.playback_source import PlaybackOptions, PlaybackSource, prepare_playback
-from soundweaver.core.speakers import DEFAULT_ATMOS, SpeakerLayout
-
-__all__ = ["SILENCE_DB", "ObjectSnapshot", "PlaybackEngine", "fold_matrix"]
+from soundweaver.features.monitor.source import PlaybackOptions, PlaybackSource, prepare_playback
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +69,7 @@ class _PCMBufferDevice(QIODevice):
 class PlaybackEngine(QObject):
     """Streaming spatial audio player supporting Atmos, ADM, AV3A/HOA, and 360RA/CICP."""
 
+    track_loading = Signal(object)  # Path
     track_loaded = Signal(object, object)  # (Path, AudioInfo)
     load_failed = Signal(str)
     state_changed = Signal(bool)
@@ -274,12 +273,13 @@ class PlaybackEngine(QObject):
             self._total_frames = 0
         # closing a source can wait on decoder subprocesses; never on the UI thread
         self._close_async(stale)
-        self._set_buffering(True)
         token = CancellationToken()
         self._path = path
         options = PlaybackOptions(self._layout, self._cicp)
         request = _LoadRequest(path, start_at, auto_play, options, token)
         self._request = request
+        self.track_loading.emit(path)
+        self._set_buffering(True)
 
         def worker() -> None:
             try:
@@ -327,10 +327,6 @@ class PlaybackEngine(QObject):
                     frames, eof, _ = source.buffer.state()
                     estimate = round(source.info.duration * self._sample_rate)
                     self._total_frames = frames if eof else max(estimate, frames)
-                elif source.audio is not None:
-                    self._sample_rate, self._total_frames = source.audio.sample_rate, source.audio.frames
-                else:
-                    self._sample_rate, self._total_frames = 48000, 0
                 self._cursor = min(self._total_frames, max(0, int(request.start_at * self._sample_rate)))
                 self._waiting_for_pcm = False
                 self.clear_ms()
@@ -371,20 +367,41 @@ class PlaybackEngine(QObject):
         fmt.setChannelCount(2)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
         device = QMediaDevices.defaultAudioOutput()
+        if device.isNull():
+            self.load_failed.emit(t("player.no_audio_device"))
+            return
         if self._sink is not None:
             self._sink.stop()
             self._sink.deleteLater()
         self._playing = True
         sink = self._sink = QAudioSink(device, fmt, self)
-        sink.stateChanged.connect(lambda state: self._queue_sink_state(sink, state))
+        sink.stateChanged.connect(self._on_sink_state, Qt.ConnectionType.QueuedConnection)
         sink.start(self._io)
         self._meter_timer.start()
         self.state_changed.emit(True)
 
-    def _queue_sink_state(self, sink: QAudioSink, state: QAudio.State) -> None:
-        # Let the Qt Multimedia callback return before stopping or replacing the sink.
+    @Slot(QAudio.State)
+    def _on_sink_state(self, state: QAudio.State) -> None:
+        sink = self._sink
+        if sink is None or self.sender() is not sink:
+            return
         if state == QAudio.State.IdleState:
-            QTimer.singleShot(0, self, lambda: self._finish_if_drained(sink))
+            self._finish_if_drained(sink)
+        elif state == QAudio.State.StoppedState:
+            self._check_sink_error(sink)
+
+    def _check_sink_error(self, sink: QAudioSink) -> None:
+        if not self._playing:
+            return
+        error = sink.error()
+        if error != QAudio.Error.NoError:
+            self._sink = None
+            sink.deleteLater()
+            self._playing = False
+            self._meter_timer.stop()
+            self._set_buffering(False)
+            self.state_changed.emit(False)
+            self.load_failed.emit(t("player.audio_output_failed", error=error.name))
 
     def _finish_if_drained(self, sink: QAudioSink) -> None:
         if (
@@ -410,7 +427,10 @@ class PlaybackEngine(QObject):
                 self.seek(0)
             self._start_sink()
         elif not self._playing:
-            self._sink.resume()
+            if sink.state() == QAudio.State.SuspendedState:
+                sink.resume()
+            else:
+                sink.start(self._io)
             self._playing = True
             self._meter_timer.start()
             self.state_changed.emit(True)
@@ -455,11 +475,10 @@ class PlaybackEngine(QObject):
         sink = self._sink
         if sink is not None:
             was_playing = self._playing
-            self._sink = None
             sink.reset()
-            sink.deleteLater()
             if was_playing:
-                self._start_sink()
+                sink.start(self._io)
+                self._meter_timer.start()
                 self._set_buffering(not self.at_end and not self.readable_frames)
         self.position_changed.emit(self.position)
 
@@ -474,12 +493,13 @@ class PlaybackEngine(QObject):
                 return np.empty((0, 2), dtype=np.float32)
             self._waiting_for_pcm = False
             start = self._cursor
-            self._cursor += avail
-
             source = self._source
             if source is None:
                 return np.empty((0, 2), dtype=np.float32)
-            block, streamed_stereo, objects = self._read_block(source, start, avail)
+            block, objects = self._read_block(source, start, avail)
+            self._cursor += len(block)
+            if not len(block):
+                return np.empty((0, 2), dtype=np.float32)
             self._last_objs = objects
             nch = block.shape[1]
             if self._cached_mask is None or self._cached_mask[0] != nch:
@@ -488,42 +508,28 @@ class PlaybackEngine(QObject):
             masked = block * mask
             self._last_ch_dbs = peaks_dbfs(masked)
 
-            if self._muted_ch or self._soloed_ch or self._muted_obj or self._soloed_obj:
-                streamed_stereo = None
-            return stereo_mix(
-                masked, mask, self._fold, source.mpegh_matrix, streamed_stereo, self._volume,
-            )
+            return stereo_mix(masked, self._fold, self._volume)
 
     def _read_block(
         self, source: PlaybackSource, start: int, frames: int,
-    ) -> tuple[np.ndarray, np.ndarray | None, list[ObjectSnapshot]]:
+    ) -> tuple[np.ndarray, list[ObjectSnapshot]]:
         if source.adm is not None:
             if source.adm_progress is not None:
                 source.adm_progress.request(start + frames)
-            block, objects = mix_adm_block(
+            return mix_adm_block(
                 source.adm, self._layout, start, frames, self._muted_obj, self._soloed_obj,
             )
-            return block, None, objects
 
-        if source.buffer is not None:
-            block = source.buffer.read(start, frames)
-            channels = source.buffer.channels
-            stereo = block[:, channels:] if source.buffer.stereo else None
-            objects = []
-            reader = source.vvm1
-            if reader is not None:
-                header = reader.header
-                row = reader.row(start // header.frame_samples)
-                if row is not None:
-                    objects = vivid_snapshots(header, row, self._muted_obj, self._soloed_obj)
-                if header.bed_channels > 0:
-                    channels = header.bed_channels
-            return block[:, : min(channels, source.buffer.channels)], stereo, objects
-
-        # A source without samples exposes zero playable frames; stay silent if not.
-        if source.audio is None:
-            return np.zeros((frames, 0), dtype=np.float32), None, []
-        return source.audio.samples[:, start : start + frames].T, None, []
+        block = source.buffer.read(start, frames)
+        reader = source.vvm1
+        if reader is None:
+            return block, []
+        header = reader.header
+        row = reader.row(start // header.frame_samples)
+        objects = vivid_snapshots(header, row, self._muted_obj, self._soloed_obj) if row is not None else []
+        if header.bed_channels > 0:
+            block = block[:, :header.bed_channels]
+        return block, objects
 
     def _emit_telemetry(self) -> None:
         source = self._source

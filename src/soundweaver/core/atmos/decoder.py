@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
-import os
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
@@ -39,7 +38,7 @@ from soundweaver.core.ffmpeg import base_command, first_audio_stream, probe, run
 from soundweaver.core.i18n import get_language, t
 from soundweaver.core.paths import cache_dir, content_key, work_root
 from soundweaver.core.pcm import AudioData, create_pcm_audio
-from soundweaver.core.process import NO_WINDOW
+from soundweaver.core.process import NO_WINDOW, available_cpu_count
 from soundweaver.core.speakers import DEFAULT_ATMOS, SpeakerLayout
 
 from .adm import AdmFile, _tracks
@@ -183,7 +182,7 @@ class _Decode:
         self.restore_objects = restore_objects
         self.remove_bed_placeholders = remove_bed_placeholders
         total = len(frames)
-        workers = min(_MAX_WORKERS, max(1, (os.process_cpu_count() or 2) - 1))
+        workers = min(_MAX_WORKERS, max(1, available_cpu_count() - 1))
         count = max(1, min(workers * _CHUNKS_PER_WORKER, total // _MIN_CHUNK_FRAMES))
         bounds = [round(total * i / count) for i in range(count + 1)]
         self.chunks = list(pairwise(bounds))

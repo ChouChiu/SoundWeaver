@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 import sys
+from importlib.resources import files
 from pathlib import Path
 
 # Required for PyInstaller frozen executables on Windows:
@@ -59,7 +60,8 @@ def main() -> int:
     set_language(lang)
 
     app.setApplicationDisplayName(t("app.title"))
-    app.setWindowIcon(QIcon.fromTheme("video-x-generic"))
+    app_icon = QIcon(str(files("soundweaver").joinpath("assets", "soundweaver.svg")))
+    app.setWindowIcon(app_icon)
 
     from soundweaver.ui import fluent
     from soundweaver.ui.logs import InterruptHandler, route_qt_messages
@@ -82,6 +84,7 @@ def main() -> int:
     from soundweaver.core.sources import kind_of
 
     window = MainWindow()
+    window.setWindowIcon(app_icon)
     args = [Path(a).expanduser() for a in sys.argv[1:] if not a.startswith("-")]
     audio = [a for a in args if a.is_file() and kind_of(a) == "audio"]
     if any(a.is_dir() for a in args) or len(audio) > 1:

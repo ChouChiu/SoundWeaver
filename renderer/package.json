@@ -9,9 +9,8 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "@applemusic-like-lyrics/core": "0.6.0",
-    "@applemusic-like-lyrics/react": "0.6.0",
-    "@applemusic-like-lyrics/react-full": "0.5.0",
+    "@applemusic-like-lyrics/core": "0.7.2",
+    "@applemusic-like-lyrics/react-full": "0.6.0",
     "@applemusic-like-lyrics/ttml": "1.0.1",
     "@pixi/app": "7.4.3",
     "@pixi/core": "7.4.3",
@@ -20,18 +19,18 @@
     "@pixi/filter-bulge-pinch": "5.1.1",
     "@pixi/filter-color-matrix": "7.4.3",
     "@pixi/sprite": "7.4.3",
-    "@puppeteer/browsers": "3.2.3",
-    "jotai": "^2",
-    "puppeteer-core": "25.12.0",
-    "react": "19",
-    "react-dom": "19",
-    "three": "0.180.0"
+    "@puppeteer/browsers": "3.3.0",
+    "jotai": "^3.0.2",
+    "puppeteer-core": "25.19.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "0.187.0"
   },
   "devDependencies": {
-    "@types/node": "^24",
-    "@types/react": "^19.3.0",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@types/three": "0.180.0",
-    "typescript": "^5.9"
+    "@types/three": "0.187.0",
+    "typescript": "^7.0.2"
   }
 }

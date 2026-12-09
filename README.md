@@ -1,8 +1,6 @@
 # SoundWeaver
 
-SoundWeaver 是一个多声道与杜比全景声（Dolby Atmos）制作工具：从 E-AC-3 JOC、AC-4、360RA
-和 Audio Vivid 码流提取分轨与 ADM BWF 母带，并生成 Apple Music 风格动态歌词、完整播放器、
-滚动波形与 3D 空间声场视频。
+SoundWeaver 可播放和监视多声道音频，从 E-AC-3 JOC、AC-4、360RA 和 Audio Vivid 码流提取分轨，并导出 ADM BWF 母带。它也能生成逐字歌词、播放器、滚动波形和 3D 声场视频。
 
 ## 快速上手
 
@@ -35,11 +33,25 @@ uv run soundweaver                       # 4. 启动
 ```bash
 uv run pytest            # 全部测试；原生组件缺失时相关用例自动跳过
 uv run ruff check .      # 静态检查
-cd renderer && bun run check   # 渲染器类型检查
-uv run python scripts/ui_snapshots.py /tmp/ui   # 离屏截取每个页面，用于布局走查
-uv run python scripts/measure_atmos_latency.py <file.m4a>      # Atmos / AC-4 A-JOC 首声延迟与分段发布
-uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边长的读取验证（同样适用 A-JOC）
+uv run python scripts/check_locales.py
+(cd renderer && bun run check && bun run build)
+uv run python scripts/ui_snapshots.py /tmp/soundweaver-ui 760 680
+uv run python scripts/measure_startup.py --repeat 7
+uv run python scripts/measure_atmos_latency.py "输入文件" /tmp/soundweaver-measure.wav
+uv run python scripts/check_grow_while_playing.py "输入文件" 18
 ```
+
+`measure_atmos_latency.py` 测量 ADM 首段发布时间和整轨解码时间。`check_grow_while_playing.py` 按墙钟读取 ADM，记录初始缓冲、预读缺口、混音耗时和临时磁盘占用。两者都支持 E-AC-3 JOC 和 AC-4 A-JOC。启动脚本用全新进程测量主窗口首次显示的耗时。
+
+## 操作路径
+
+| 场景 | 如何操作 | 遇到问题时 |
+| :--- | :--- | :--- |
+| 单曲导出 | 在「素材」添加音频，勾选输出。选择输出后点「配置」，或按 `Enter` 打开该页。点「开始导出」。 | 输出行和底部操作栏会列出缺少的素材或依赖。 |
+| 批量或专辑 | 在「素材」切到「批量 / 专辑」，添加多首曲目或整个专辑目录。检查各曲目的输出状态后开始导出。 | 提交前可以查看将跳过的曲目和需要确认的覆盖操作。 |
+| 实时播放 | 点底部封面进入监视页，再选择「添加曲目」或拖入音频。在列表双击或按 `Enter` 切歌。 | 播放条会显示加载、缓冲和失败状态。加载失败后可以重新选曲。设备错误时，检查系统输出设备后再按播放。 |
+| 监视与歌词 | 选房间或球面布局，在侧栏切换「播放列表」与「同步歌词」。歌词需与音频同目录、同名。 | 无空间对象的音源仍可查看通道电平。无 TTML 时，歌词页会提示文件放置位置。 |
+| 任务与日志 | 查看导出进度，双击已完成的任务打开产物。 | 失败时在日志里查看原因。若已进入全窗口监视，先按 `Esc` 退出该视图。 |
 
 ## 主要功能
 
@@ -48,7 +60,7 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 - **内置 E-AC-3 JOC 软解**：基于 ETSI TS 103 420 直接从码流重构空间音频对象，支持流媒体常见的 5.1 核心下混 JOC 码流
 - **内置 AC-4 软解**：按 ETSI TS 103 190 实现（频谱解码、立体声与多声道矩阵、IMDCT 块切换、A-SPX、A-CPL），解码结果缓存为 FLAC 供分轨、波形与播放器视频复用；支持裸 `.ac4` 码流。解码结果已与同曲 E-AC-3 版本及 Dolby 测试码流的 AAC / DD+ 参考对照验证
 - **AC-4 杜比全景声（A-JOC）**：对象由下混信号经 A-JOC 重建，复用 E-AC-3 全景声的同一套渲染器，扬声器渲染、声场视频与 ADM BWF 导出均可用；已用真实母带验证 7.1.4 渲染逐声道相关度与电平一致性。沉浸式声道元素（声道模式 11 以上）暂不支持
-- **可选 OBJ 还原**：E-AC-3 JOC 和 AC-4 A-JOC 共用 ADM 导出中的「还原共用槽位中的对象」开关，默认关闭。开启后使用全局位置先验，先保留元数据声明的声床、ISF 与 LFE；动态槽曾出现的位置纳入全曲候选，短于分析 hop 的原始坐标也保留。按实际时间统计停留、跨槽重复出现及音频置信度，静音和短闪坐标只作待定证据。有足够独立音色证据时，即使当前槽停在固定混合重心，也可用此前出现的两个位置分离；活跃区间跟随音频，证据不足时保留原对象。A-JOC 按码流实际数量处理（包括 20 槽），不硬编码为 15 或 20；这是启发式恢复，并非保证还原录音室母带。
+- **可选对象还原**：导出 E-AC-3 JOC 或 AC-4 A-JOC 的 ADM 时，可开启「还原共用槽位中的对象」。此选项默认关闭。启用后保留声床、ISF 和 LFE，再用整曲的位置、活动区间和音色线索尝试拆分共用对象。证据不足时保留原对象。还原结果取决于码流包含的线索。
 - **13 种渲染布局**：2.0、5.1、5.1.2–5.1.6、7.1–7.1.6、9.1.2–9.1.6 与 22.2，按对象位置做恒功率房间声像；渲染到 2.0 / 5.1 / 7.1 时套用码流自带的 trim 修剪并遵守对象的区域约束；ISF 对象按环形布局定位
 - **多声道母带与单声道导出**：支持按目标布局导出多声道 WAV / CAF 母带，或按人耳层 / 空中层快捷勾选导出独立单声道 WAV 通道
 - **Audio Vivid（`.av3a`）编解码**：支持解码 Audio Vivid 码流，并将声床或 HOA PCM 音频编码为 AVS3-P3 `.av3a` 码流
@@ -60,7 +72,7 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 
 ### 视频可视化生成
 
-- **Apple Music 风格播放器视频**（`.mkv` / `.webm`）：横屏左封面右歌词、竖屏自适应手机布局；Mesh Gradient 流体渐变（可随 50–120 Hz 低频律动）、动态色块与透明背景；逐帧 FFT 频谱、曲目信息、进度条与 Dolby Atmos 徽标；自动过滤歌词首尾的制作人员与版权声明；支持按当前参数低分辨率实时渲染片段预览
+- **Apple Music 风格播放器视频**（`.mkv` / `.webm`）：横屏左封面右歌词、竖屏自适应手机布局；Mesh Gradient 流体渐变、Titanium 金属流光（均支持随 50–120 Hz 低频律动）、Isolation 动态色块与透明背景；逐帧 FFT 频谱、曲目信息、进度条与 Dolby Atmos 徽标；自动过滤歌词首尾的制作人员与版权声明；支持按当前参数低分辨率实时渲染片段预览
 - **逐字动态歌词视频**（`.webm`）：单行居中动态字幕，逐字平滑高亮与淡入淡出，VP9 透明通道可直接叠加进剪辑轨道
 - **3D 空间声场可视化**（`.webm`）：实时展示全景声与 360RA 对象的三维位置、电平光晕与运动轨迹，支持按分轨联动暗化
 - **水平滚动波形**（`.mp4`）：双声道上下分轨滚动，中央固定播放头，左侧高亮、右侧暗化，经动态范围压缩强化细节
@@ -86,8 +98,8 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 | **打开音频** | `Ctrl + O` | 在单曲页面选择音频文件 |
 | **选择封面** | `Ctrl + Shift + O` | 选择封面图片或动态视频封面 |
 | **选择歌词** | `Ctrl + L` | 选择 TTML 逐字歌词文件 |
-| **开始任务** | `Ctrl + Enter` | 将勾选的产物加入队列并开始处理 |
-| **中止任务 / 退出全屏** | `Esc` | 取消当前正在执行的任务；无运行中任务时退出全窗口 3D 监视 |
+| **开始导出** | `Ctrl + Enter` | 将勾选的输出加入任务队列 |
+| **退出全窗口监视 / 取消任务** | `Esc` | 全窗口监视中先退出该视图。其他页面有任务运行时打开取消确认。 |
 | **添加单曲** | `Ctrl + Shift + B` | 在批量页面添加单曲音频 |
 | **导入专辑** | `Ctrl + Shift + M` | 导入整个专辑目录并开启专辑模式 |
 | **移除音轨** | `Delete` | 在批量列表或播放列表中移除所选音轨 |
@@ -95,7 +107,7 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 
 ## 性能与渲染机制
 
-- **播放器分段预读**：普通音频、360RA、Audio Vivid 和 AC-4（含 A-JOC 对象流）先缓冲约半秒即可出声，后台预读约 6 秒；已解码片段保留在临时文件供跳转，切歌与解码关闭不阻塞界面。Atmos 与 AC-4 A-JOC 对象播放边解码边发布：元数据先以首个分段的部分时间线发布，对象轨迹随解码推进原位补全
+- **实时播放**：可直接读取的音频和已缓存的 AC-4 FLAC 按需读取。其余流式音源先缓冲约半秒 PCM，再边播边解码。跳进未解码区域会继续缓冲。AC-4 A-JOC 优先解码较短的开头，再交错安排后续元数据解析与音频渲染。已解码片段暂存在磁盘，供回跳读取。
 - **GPU Vulkan 硬件合成**：页面与 Three.js 场景通过 ANGLE Vulkan 启用显卡渲染，分段浏览器分时调度 GPU
 - **确定性分段并行**：无头 Chromium 基于 CDP `BeginFrame` 确定性时钟切片并行渲染，渲染完毕后无损拼接，段落间无接缝跳变；无歌词区间复用透明关键帧跳过空跑
 - **快速截图**：不透明视频默认 JPEG（质量 90）帧流，截图耗时约为 PNG 的一半（720p 播放器片段 CRF 18 编码后 SSIM 0.997）
@@ -105,13 +117,12 @@ uv run python scripts/check_grow_while_playing.py <file.m4a>   # ADM 边播边�
 
 ## 项目结构
 
-功能驱动组织，每个功能自成一片：
-
-- `features/`：`source` 与 `batch` 将素材整理为 `Project`；`monitor` 管理播放列表、播放条与空间监视；`tasks` 管理任务视图、日志与 Qt 工作线程。分轨、渐变、波形、歌词、播放器视频与声场各有 `panel.py`（Qt 面板）和独立于 Qt 的 `service.py`（生成并执行输出步骤），功能之间不互相引用，只通过 `core.project.PlanContext` 通信
-- `ui/`：共用 Fluent 控件、主题色、字体、间距与键盘焦点样式；`feature_registry.py` 注册输出面板并规定顺序，`export_workflow.py` 组装单曲与批量导出预检，主窗口负责导航、确认对话框与执行状态｜[Fluent 2 布局](https://fluent2.microsoft.design/layout) · [可访问性](https://fluent2.microsoft.design/accessibility)
-- `core/`：`planning.py` 定义规划合约与路径检查，`runner.py` 执行任务并控制并行与取消；`playback_source.py` 按格式准备 PCM 与对象元数据，`playback_mix.py` 负责混音与电平，`playback.py` 管理 Qt 音频设备；`atmos/` 与 `ac4/` 是两套规范实现的位流解码器
+- `src/soundweaver/features/` 按功能组织。`source` 与 `batch` 构建 `Project`，输出功能用 `panel.py` 配置选项、用不依赖 Qt 的 `service.py` 规划和执行。`monitor` 负责实时播放和 3D 监视。播放器视频及预览在 `player`，任务队列和日志在 `tasks`。功能共享 `Project`、`PlanContext` 和 `Step` 等核心接口。[实时监视模块说明](src/soundweaver/features/monitor/README.md)
+- `src/soundweaver/ui/` 提供窗口、导航、通用控件和导出流程。`main_window.py` 与 `feature_registry.py` 装配各功能。[Fluent 2 布局](https://fluent2.microsoft.design/layout) · [可访问性](https://fluent2.microsoft.design/accessibility)
+- `core/`：`planning.py` 定义规划合约与路径检查，`runner.py` 执行任务并控制并行与取消；`atmos/` 与 `ac4/` 是两套规范实现的位流解码器
 - `core/codecs/` 与 `native/`：编解码原生组件（交接与迁移结论见 [HANDOFF.md](HANDOFF.md)）；`adm_bwf.py` 是 ADM 写入器共用的容器层，`mpegh_adm.py` 负责 360RA 对象轨道与声床
 - `renderer/src/`：按歌词（`page/`）、播放器（`player/`）、声场（`soundfield/`）与实时监视（`monitor/`）组织，共用场景工具与浏览器导出流程在 `shared/` 与 `cli/`
+- `tests/monitor/` 验证播放引擎、缓存、缓冲和扬声器映射。跨功能流程与核心编解码仍在 `tests/`。
 
 ## 开源许可
 

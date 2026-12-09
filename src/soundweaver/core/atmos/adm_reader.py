@@ -11,6 +11,7 @@ import bisect
 import logging
 import math
 import struct
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -388,6 +389,10 @@ class PreparedADM:
         self._fh = None
         # unbuffered: a buffered handle would serve a rewritten axml from its cache
         self._probe: BinaryIO | None = None
+        self._probe_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._refreshing = False
+        self._closed = False
         self._apply_tracks(channel_formats, track_to_channel, uid_to_channel)
 
     def _apply_tracks(
@@ -419,34 +424,63 @@ class PreparedADM:
             tracks.append(ADMTrack(ch_idx, cname, is_obj, is_lfe, spk, tuple(blocks)))
 
         tracks.sort(key=lambda t: t.channel_index)
-        self.tracks = tuple(tracks)
-        self._block_starts: dict[int, tuple[float, ...]] = {
-            tr.channel_index: tuple(b.start for b in tr.blocks) for tr in self.tracks
-        }
-        self.info = ADMInfo(
+        tracks_tuple = tuple(tracks)
+        block_starts = {tr.channel_index: tuple(b.start for b in tr.blocks) for tr in tracks_tuple}
+        info = ADMInfo(
             sample_rate=self.sample_rate,
             channels=self.channels,
             bits_per_sample=self._bits,
             frame_count=self.frame_count,
             duration=self.duration,
             bed_channels=tuple(bed_labels),
-            object_count=sum(1 for t in self.tracks if t.is_object),
-            tracks=self.tracks,
+            object_count=sum(1 for t in tracks_tuple if t.is_object),
+            tracks=tracks_tuple,
         )
+        self.tracks = tracks_tuple
+        self._block_starts = block_starts
+        self.info = info
+        self._snapshot = (tracks_tuple, block_starts, info)
 
     def close(self) -> None:
         """Close the cached read handles if open."""
+        with self._probe_lock:
+            self._closed = True
+            probe = getattr(self, "_probe", None)
+            if probe is not None:
+                self._probe = None
+                probe.close()
         fh = getattr(self, "_fh", None)
         if fh is not None:
             self._fh = None
             fh.close()
-        probe = getattr(self, "_probe", None)
-        if probe is not None:
-            self._probe = None
-            probe.close()
 
     def __del__(self) -> None:
         self.close()
+
+    def _refresh_once(self) -> bool:
+        with self._probe_lock:
+            if self._closed:
+                return False
+            try:
+                if self._axml_size() == self._axml_chunk.size:
+                    return False
+            except OSError:
+                return False
+        for _ in range(self._REWRITE_RETRIES):
+            try:
+                with self._probe_lock:
+                    if self._closed:
+                        return False
+                    size = self._axml_size()
+                    raw = self._read_axml(size)
+                formats, track_to_channel, uid_to_channel = _parse_axml(raw)
+            except (OSError, ADMReadError):
+                time.sleep(0.005)
+                continue
+            self._axml_chunk = ChunkInfo(self._axml_offset, size)
+            self._apply_tracks(formats, track_to_channel, uid_to_channel)
+            return True
+        return False
 
     def refresh(self) -> bool:
         """Re-read the axml when the decoder rewrote it; True when the tracks changed.
@@ -457,26 +491,31 @@ class PreparedADM:
         tracks it already has.  Rate-limited to one length probe per interval.
         """
         now = time.monotonic()
-        if now - self._last_probe < self._REFRESH_INTERVAL:
-            return False
-        self._last_probe = now
-        try:
-            if self._axml_size() == self._axml_chunk.size:
+        with self._refresh_lock:
+            if now - self._last_probe < self._REFRESH_INTERVAL:
                 return False
-        except OSError:
-            return False
-        for _ in range(self._REWRITE_RETRIES):
+            self._last_probe = now
+        return self._refresh_once()
+
+    def request_refresh(self) -> None:
+        """Probe and parse updated axml off the audio callback thread."""
+        now = time.monotonic()
+        with self._refresh_lock:
+            if self._closed or self._refreshing or now - self._last_probe < self._REFRESH_INTERVAL:
+                return
+            self._last_probe = now
+            self._refreshing = True
+
+        def worker() -> None:
             try:
-                size = self._axml_size()
-                raw = self._read_axml(size)
-                formats, track_to_channel, uid_to_channel = _parse_axml(raw)
-            except (OSError, ADMReadError):
-                time.sleep(0.005)
-                continue
-            self._axml_chunk = ChunkInfo(self._axml_offset, size)
-            self._apply_tracks(formats, track_to_channel, uid_to_channel)
-            return True
-        return False
+                self._refresh_once()
+            except Exception:
+                logger.debug("Async ADM refresh failed", exc_info=True)
+            finally:
+                with self._refresh_lock:
+                    self._refreshing = False
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _axml_size(self) -> int:
         """The axml chunk's length field as it is on disk right now."""

@@ -7,10 +7,9 @@ The stretches of `parallel` are each decoded and rendered by a worker of their
 own.  This process goes through the parse pass's metadata in order, for the
 trace and for the renderer's glides, whose state at each stretch's first frame
 it hands over (as `atmos.decoder` does), then resamples what the workers wrote.
-For playback the ADM is published with the timeline the first stretches' parse
-has produced and rewritten in place as the parse grows it, the way
-`atmos.decoder` publishes its scan; the first two stretches render here, so
-their audio streams out while the workers ramp up.
+For playback the first stretch streams directly into ADM while the pool warms
+up. Parsing and rendering share the worker queue, with just a few parses ahead
+of the render jobs. PCM and its timeline are published in order.
 """
 
 from __future__ import annotations
@@ -54,6 +53,8 @@ from .frame import ALIGNMENT, FrameDecoder
 from .toc import read_toc, sync_frames
 
 logger = logging.getLogger(__name__)
+_PLAYBACK_PARSE_AHEAD = 4
+_PLAYBACK_PENDING = 8
 
 
 def is_ajoc(frame: bytes) -> bool:
@@ -376,8 +377,9 @@ class _Render:
         on_adm_chunk: Callable[[Path, int], None] | None,
     ) -> ObjectTrace:
         self.do_restore = self.restore_objects and on_adm_chunk is None
-        playback = self.out is None and self.adm_path is not None and on_adm_chunk is not None
-        stretches = parallel.plan(self.frames)
+        streaming = self.adm_path is not None and on_adm_chunk is not None
+        playback = self.out is None and streaming
+        stretches = parallel.plan(self.frames, playback=playback)
         if self.out is not None and self.resampled:
             self.speakers = self._coded("speakers.f32", len(self.layout.channels))
         feeds = Resampler(self.ratio, len(self.layout.channels))
@@ -400,55 +402,40 @@ class _Render:
 
         try:
             with parallel.worker_pool(len(stretches)) as pool:
-                parse = parallel.Parse(pool, self.frames, stretches, token, here=1)
+                parse = parallel.Parse(
+                    pool, self.frames, stretches, token, here=1,
+                    prefetch=_PLAYBACK_PARSE_AHEAD if playback else None,
+                )
                 pending: deque = deque()
-                # playback renders the first two stretches here, so the workers
-                # start on the third; everything else is handed out from the first
-                queued = min(2, len(stretches)) if playback else 1
+                queued = 1
 
-                def submit(block: bool) -> None:
+                def submit(block: bool, stop: int = len(stretches)) -> None:
                     nonlocal queued
-                    while queued < len(stretches):
+                    while queued < stop and (not playback or len(pending) < _PLAYBACK_PENDING):
                         s = stretches[queued]
-                        if not parse.take(max(s.start, 1), block):
+                        if not parse.take(s.start, block):
                             return
-                        self._take(parse, max(s.start, 1))
+                        self._take(parse, s.start)
                         pending.append(
                             (s, pool.apply_async(_render_stretch, (self._job(s, parse),)))
                         )
                         queued += 1
+                        if playback:
+                            parse.queue_through(queued + _PLAYBACK_PARSE_AHEAD)
+                        block = False
 
-                # the first stretch is rendered here while the workers start, the second
-                # handed out before it
-                parse.take(1, block=True)
-                self._take(parse, 1)
-                if self.adm is not None and on_adm_chunk is not None:
-                    # the playback reader starts on the timeline the first stretch ships,
-                    # so take its metadata before publishing: chunk 0 follows without
-                    # waiting for the whole parse
-                    if not parse.take(stretches[0].stop, True):
-                        raise parse.error()
-                    self._take(parse, stretches[0].stop)
-                first = self._job(stretches[0], parse)
-                # the second playback stretch renders here too: its job is built now,
-                # with the renderer glides it starts from
-                second = self._job(stretches[1], parse) if playback and queued > 1 else None
-                if second is not None:
-                    # and its span joins the published timeline before the workers'
-                    # first decode is handed out past it
-                    if not parse.take(stretches[1].stop, True):
-                        raise parse.error()
-                    self._take(parse, stretches[1].stop)
-                if not playback:
-                    submit(block=False)
-                    pending.appendleft((stretches[0], parallel.done(_render_stretch(first))))
-                if self.adm is not None and on_adm_chunk is not None:
-                    # Publish with the timeline gathered so far and rewrite the axml in
-                    # place as the parse grows it (`AdmFile.refresh`); the reader picks
-                    # the grown blocks up the same way it does for the Atmos decode.
-                    submit(block=False)
+                first_stretch = stretches[0]
+                first_metadata = first_stretch.stop if streaming else 1
+                if not parse.take(first_metadata, True):
+                    raise parse.error()
+                self._take(parse, first_metadata)
+                first = self._job(first_stretch, parse)
+                if streaming:
                     readback = self.adm.prepare_readback(self.tracer.keys, self.tracer.size_keys)
                 if playback:
+                    # The second stretch only needs the state at the end of the first.
+                    # Start its render before queuing the rest of the metadata pass.
+                    submit(block=False, stop=2)
                     if self.resampled:
                         adm_tracks = Resampler(self.ratio, self.adm.channels, 12000)
 
@@ -459,16 +446,14 @@ class _Render:
                             return 0
                         count = self._put_adm(ready, True)
                         publish()
+                        submit(block=False)
                         return count
 
-                    # the first two stretches render here: their audio streams out while
-                    # the pool parses, carrying the reader over the workers' ramp
                     measured, clipped, _ = _render_stretch(first, emit_adm)
-                    if second is not None:
-                        more, more_clipped, _ = _render_stretch(second, emit_adm)
-                        measured.extend(more)
-                        clipped += more_clipped
-                    on_fraction(stretches[queued - 1].stop / len(self.frames))
+                    on_fraction(first_stretch.stop / len(self.frames))
+                else:
+                    submit(block=False)
+                    pending.appendleft((first_stretch, parallel.done(_render_stretch(first))))
                 while pending or (queued < len(stretches) and not parse.broken):
                     submit(block=not pending)
                     if not pending:
@@ -478,6 +463,12 @@ class _Render:
                         token.raise_if_cancelled()
                         submit(block=False)
                         result.wait(0.05)
+                    if playback and s.stop > self.taken:
+                        if not parse.take(s.stop, True):
+                            raise parse.error()
+                        self._take(parse, s.stop)
+                    if playback and s is stretches[1]:
+                        self.adm.refresh(force=True)
                     part_measured, part_clipped, part_features = result.get()
                     measured.extend(part_measured)
                     clipped += part_clipped

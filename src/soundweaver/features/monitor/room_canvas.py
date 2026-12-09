@@ -17,11 +17,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from soundweaver.core.playback_mix import SILENCE_DB, ObjectSnapshot
 from soundweaver.features.monitor.meters import (
     SELECTED_OBJECT_COLOR,
     object_color,
 )
+from soundweaver.features.monitor.mix import SILENCE_DB, ObjectSnapshot
 from soundweaver.features.monitor.speakers import MonitorSpeaker
 
 LOGIC_OBJECT_COLOR = "#2965a6"

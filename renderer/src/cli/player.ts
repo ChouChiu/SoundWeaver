@@ -17,7 +17,18 @@ import { mkdtemp, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import type { AudioFrames, BackgroundKind, ControlsKind, LyricSize, MotionFrames, PlayerOptions, PlayerTrack } from "../shared/api";
+import type {
+	AudioFrames,
+	BackgroundKind,
+	ControlsKind,
+	LyricSize,
+	MaskObsceneMode,
+	MotionFrames,
+	PaletteAlgorithm,
+	PlayerOptions,
+	PlayerTrack,
+	VerticalCoverLayout,
+} from "../shared/api";
 import { analyse } from "./analysis";
 import { headlessShell, WEBGL_ARGS } from "./chrome";
 import { type AudioMode, CODECS, type Codec, muxAudio } from "./ffmpeg";
@@ -27,7 +38,10 @@ import { renderTimeline, start } from "./parallel";
 import { Stage, type StageSettings } from "./stage";
 import { KeyedError } from "../shared/errors";
 
-const BACKGROUNDS: BackgroundKind[] = ["mesh", "isolation", "solid", "none"];
+const BACKGROUNDS: BackgroundKind[] = ["mesh", "isolation", "titanium", "solid", "none"];
+const PALETTES: PaletteAlgorithm[] = ["auto", "kmeans", "octtree"];
+const VERTICAL_COVERS: VerticalCoverLayout[] = ["auto", "force-normal", "force-immersive"];
+const MASK_MODES: MaskObsceneMode[] = ["", "full-mask", "partial-mask"];
 const CONTROLS: ControlsKind[] = ["controls", "fft", "none"];
 const SIZES: LyricSize[] = ["tiny", "extra-small", "small", "medium", "large", "extra-large", "huge"];
 const AUDIO_MODES: AudioMode[] = ["none", "encode", "copy"];
@@ -61,6 +75,9 @@ function parseOptions(argv = process.argv.slice(2)) {
 			color: { type: "string", default: "#111111" },
 			seed: { type: "string", default: "1" },
 			"light-wave": { type: "boolean", default: false },
+			"palette-algorithm": { type: "string", default: "auto" },
+			"vertical-cover": { type: "string", default: "auto" },
+			"mask-obscene": { type: "string", default: "" },
 			font: { type: "string", default: "" },
 			"font-weight": { type: "string", default: "0" },
 			"letter-spacing": { type: "string", default: "0" },
@@ -134,6 +151,9 @@ function parseOptions(argv = process.argv.slice(2)) {
 		color: values.color!,
 		seed: Math.floor(number("seed", values.seed, 0)),
 		lightWave: values["light-wave"]!,
+		paletteAlgorithm: choice("palette-algorithm", values["palette-algorithm"], PALETTES),
+		verticalCover: choice("vertical-cover", values["vertical-cover"], VERTICAL_COVERS),
+		maskObscene: choice("mask-obscene", values["mask-obscene"], MASK_MODES),
 		fontFamily: values.font!,
 		fontWeight: number("font-weight", values["font-weight"], 0, 1000),
 		letterSpacing: number("letter-spacing", values["letter-spacing"], -1, 1),
@@ -268,7 +288,10 @@ start(async (run) => {
 	const cover = opts.cover ? await dataUrl(opts.cover) : null;
 	// the stills go by file URL: as data URLs they would be copied into every browser whole
 	const motion = opts.coverFrames ? await motionFrames(opts.coverFrames) : null;
-	const want = { low: opts.beat && opts.options.background === "mesh", fft: opts.options.controls === "fft" };
+	const want = {
+		low: opts.beat && (opts.options.background === "mesh" || opts.options.background === "titanium"),
+		fft: opts.options.controls === "fft",
+	};
 	let audio: AudioFrames | null = null;
 	if (opts.audio && (want.low || want.fft)) {
 		status({ key: "analyse_audio" });

@@ -9,7 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShowEvent
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -45,8 +45,8 @@ from soundweaver.ui.scrolling import DirectScrollArea
 
 logger = logging.getLogger(__name__)
 
-# caches rebuilt on demand: decoded Atmos traces and motion artwork frames
-_CLEARABLE = ("cache", "motion")
+# caches rebuilt on demand: decoded Atmos traces, motion artwork, AC-4 PCM, and covers
+_CLEARABLE = ("cache", "motion", "ac4", "covers")
 
 
 def _app_version() -> str:
@@ -69,6 +69,16 @@ class SettingsPage(QWidget):
     def __init__(self, shortcuts: Sequence[QAction], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._running = False
+        self._shortcuts = shortcuts
+        self.clear_button: PushButton | None = None
+
+    def showEvent(self, event: QShowEvent) -> None:
+        if self.layout() is None:
+            self._build()
+            self.set_running(self._running)
+        super().showEvent(event)
+
+    def _build(self) -> None:
         self._nvenc_probe = Latest(self)
         self._cache_cleaner = Latest(self)
         scroll = DirectScrollArea(self)
@@ -81,7 +91,7 @@ class SettingsPage(QWidget):
         column.addWidget(self._general_group(container))
         column.addWidget(self._environment_group(container))
         column.addWidget(self._storage_group(container))
-        column.addWidget(self._shortcuts_group(container, shortcuts))
+        column.addWidget(self._shortcuts_group(container, self._shortcuts))
         column.addWidget(self._about_group(container))
         column.addStretch(1)
         scroll.setWidget(container)
@@ -105,6 +115,7 @@ class SettingsPage(QWidget):
         for label, data in items:
             combo.addItem(label, data)
         combo.setCurrentIndex(max(0, combo.findData(current)))
+        widgets.focus_ring(combo)
         return combo
 
     def _general_group(self, parent: QWidget) -> SettingCardGroup:
@@ -175,13 +186,9 @@ class SettingsPage(QWidget):
         self._nvenc_card = SettingCard(
             FluentIcon.SPEED_HIGH,
             t("settings.encoders_status"),
-            t("settings.encoders_software_only"),
+            t("settings.encoders_checking") if ffmpeg_ok else t("settings.ffmpeg_missing"),
             group,
         )
-        self._nvenc_badge = InfoBadge.warning(
-            t("settings.status_software"), parent=self._nvenc_card
-        )
-        self._trailing(self._nvenc_card, self._nvenc_badge)
         group.addSettingCard(self._nvenc_card)
         if ffmpeg_ok:
             self._nvenc_probe.run(
@@ -220,8 +227,10 @@ class SettingsPage(QWidget):
         scratch = SettingCard(FluentIcon.FOLDER, t("settings.scratch_cache"), str(WORK_ROOT), group)
         scratch.setToolTip(t("settings.scratch_cache_desc"))
         open_scratch = PushButton(t("settings.open_dir"), scratch)
+        widgets.focus_ring(open_scratch)
         open_scratch.clicked.connect(lambda: self._open_path(WORK_ROOT))
         self.clear_button = PushButton(t("settings.clear_cache"), scratch)
+        widgets.focus_ring(self.clear_button)
         self.clear_button.setToolTip(t("settings.clear_cache_tip"))
         self.clear_button.clicked.connect(self._clear_cache)
         self._trailing(scratch, open_scratch, self.clear_button)
@@ -230,6 +239,7 @@ class SettingsPage(QWidget):
         conf_file = Path(QSettings().fileName())
         config = SettingCard(FluentIcon.DOCUMENT, t("settings.config_file"), str(conf_file), group)
         open_config = PushButton(t("settings.open_dir"), config)
+        widgets.focus_ring(open_config)
         open_config.clicked.connect(lambda: self._open_path(conf_file.parent))
         self._trailing(config, open_config)
         group.addSettingCard(config)
@@ -253,6 +263,7 @@ class SettingsPage(QWidget):
             f"{t('settings.app_version')} {_app_version()} (AGPL-3.0-or-later)",
             group,
         )
+        widgets.focus_ring(about.button)
         about.clicked.connect(self.about_requested)
         group.addSettingCard(about)
         return group
@@ -269,16 +280,13 @@ class SettingsPage(QWidget):
             if nvenc
             else InfoBadge.warning(t("settings.status_software"), parent=self._nvenc_card)
         )
-        layout = self._nvenc_card.hBoxLayout
-        if layout.indexOf(self._nvenc_badge) >= 0:
-            layout.replaceWidget(self._nvenc_badge, badge)
-        self._nvenc_badge.deleteLater()
-        self._nvenc_badge = badge
+        self._trailing(self._nvenc_card, badge)
 
     def set_running(self, running: bool) -> None:
         """A run reads the caches; they are not cleared under it."""
         self._running = running
-        self.clear_button.setEnabled(not running and not self._cache_cleaner.busy)
+        if self.clear_button is not None:
+            self.clear_button.setEnabled(not running and not self._cache_cleaner.busy)
 
     @staticmethod
     def _open_path(path: Path) -> None:
@@ -312,6 +320,12 @@ class SettingsPage(QWidget):
         self.clear_button.setEnabled(not self._running)
         if isinstance(result, Exception):
             logger.warning("cache clear failed: %s", result)
+            InfoBar.error(
+                t("settings.clear_cache"),
+                str(result) or type(result).__name__,
+                duration=5000,
+                parent=self.window(),
+            )
             return
         freed = int(result)  # type: ignore[arg-type]
         InfoBar.success(

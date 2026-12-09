@@ -13,6 +13,7 @@ from soundweaver.core.task import Step
 from soundweaver.features.waveform.service import WaveformSpec, waveform_step, waveform_target
 from soundweaver.ui import widgets
 from soundweaver.ui.feature import FeaturePanel
+from soundweaver.ui.track_list import TrackItem, TrackList
 
 DEFAULT_TRACKS = ("surround",)
 
@@ -25,7 +26,7 @@ class WaveformPanel(FeaturePanel):
 
     def __init__(self, settings: QSettings, parent=None) -> None:
         super().__init__(settings, parent)
-        self.tracks = widgets.TrackList()
+        self.tracks = TrackList()
         self.tracks.changed.connect(self.changed)
 
         d = WaveformSpec()
@@ -110,7 +111,7 @@ class WaveformPanel(FeaturePanel):
             else:
                 text = track.label + ("" if track.exists else t("waveform.pending_suffix"))
             items.append(
-                widgets.TrackItem(
+                TrackItem(
                     track.key, text, f"{track.hint}\n{track.path}",
                     pending=not track.is_original and not track.exists,
                 )

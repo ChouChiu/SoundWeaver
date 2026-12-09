@@ -19,7 +19,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.pcm import AudioData
@@ -124,6 +123,8 @@ def _smooth(values: np.ndarray, frames: int = SMOOTHING_FRAMES) -> np.ndarray:
     """Average a spectrogram over a few frames, symmetrically."""
     if np.iscomplexobj(values):
         return _smooth(values.real, frames) + 1j * _smooth(values.imag, frames)
+    from scipy.ndimage import uniform_filter1d
+
     return uniform_filter1d(values, frames, axis=0, mode="nearest")
 
 

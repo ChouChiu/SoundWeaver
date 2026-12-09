@@ -11,9 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QPropertyAnimation, QSettings, Qt
+from PySide6.QtCore import QEvent, QObject, QPropertyAnimation, QRect, QSettings, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPalette
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QWidget
 from qfluentwidgets import (
     BodyLabel,
     FluentIcon,
@@ -30,6 +30,7 @@ from qfluentwidgets import (
 )
 from qfluentwidgets import ComboBox as _ComboBox
 from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
+from qfluentwidgets.components.widgets.spin_box import SpinBoxBase
 
 from soundweaver.core.i18n import t
 
@@ -54,6 +55,7 @@ _ICONS: dict[str, FluentIcon] = {
     "list-remove": FluentIcon.REMOVE,
     "edit-clear": FluentIcon.CANCEL,
     "edit-clear-all": FluentIcon.BROOM,
+    "edit-copy": FluentIcon.COPY,
     "document-import": FluentIcon.DOWNLOAD,
     "insert-image": FluentIcon.PHOTO,
     "text-xml": FluentIcon.FONT,
@@ -300,6 +302,63 @@ def _fade_in_unshadowed(self: MaskDialogBase, event) -> None:
 # while it runs, for every mask dialog, the colour dialog included.  Closing needs
 # nothing: the library already removes the shadow before fading out.
 MaskDialogBase.showEvent = _fade_in_unshadowed
+
+
+class _SpinBoxEditFix(QObject):
+    """Restore SpinBox lineEdit geometry collapsed to 1 px by Qt 6.12 style subControlRect."""
+
+    def __init__(self, box: QAbstractSpinBox) -> None:
+        super().__init__(box)
+        self._box = box
+        self._fixing = False
+        box.installEventFilter(self)
+        box.lineEdit().installEventFilter(self)
+
+    def _sync(self) -> None:
+        if self._fixing:
+            return
+        box = self._box
+        w, h = box.width(), box.height()
+        if w <= 30 or h <= 4:
+            return
+        right = 10
+        compact_btn = getattr(box, "compactSpinButton", None)
+        if compact_btn is not None and compact_btn.isVisibleTo(box):
+            right = max(26, compact_btn.width())
+        elif (up_btn := getattr(box, "upButton", None)) is not None and up_btn.isVisibleTo(box):
+            right = 80
+        target = QRect(10, 1, max(1, w - 10 - right), max(1, h - 2))
+        edit = box.lineEdit()
+        if edit.geometry() == target:
+            return
+        self._fixing = True
+        try:
+            edit.setGeometry(target)
+        finally:
+            self._fixing = False
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() in (
+            QEvent.Type.Show,
+            QEvent.Type.Resize,
+            QEvent.Type.StyleChange,
+            QEvent.Type.LayoutRequest,
+        ):
+            self._sync()
+        return False
+
+
+_spin_init = SpinBoxBase.__init__
+
+
+def _spin_init_fixed(self: SpinBoxBase, parent=None) -> None:
+    _spin_init(self, parent)
+    _SpinBoxEditFix(self)
+
+
+# Qt 6.12's QStyleSheetStyle returns a 1 px SC_SpinBoxEditField for QAbstractSpinBox
+# subclasses with NoButtons and custom QSS padding; keep the embedded QLineEdit sized.
+SpinBoxBase.__init__ = _spin_init_fixed
 
 
 class MessageDialog(MessageBoxBase):

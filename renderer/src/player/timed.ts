@@ -15,7 +15,12 @@
  * instance is kept so a segment can jump to its start.
  */
 
-import { IsolationRenderer, LyricPlayer, MeshGradientRenderer } from "@applemusic-like-lyrics/core";
+import {
+	IsolationRenderer,
+	LyricPlayer,
+	MeshGradientRenderer,
+	TitaniumRenderer,
+} from "@applemusic-like-lyrics/core";
 import { random, randomFrom, song } from "./clock";
 import { KeyedError } from "../shared/errors";
 
@@ -137,6 +142,43 @@ export class TimedIsolationRenderer extends IsolationRenderer {
 		super(canvas);
 		settleAlbums(this as unknown as RendererInternals, ["rollRandomParameters"]);
 		driveBySong(this as unknown as RendererInternals);
+	}
+}
+
+interface TitaniumInternals extends RendererInternals {
+	flowTime: number;
+	volume: number;
+	smoothedVolume: number;
+	rollRandomParameters(): void;
+}
+
+export class TimedTitaniumRenderer extends TitaniumRenderer {
+	constructor(canvas: HTMLCanvasElement) {
+		super(canvas);
+		const inner = this as unknown as TitaniumInternals;
+		settleAlbums(inner, ["rollRandomParameters", "rollPaletteOrder", "rollCrestTarget"]);
+		inner.rollRandomParameters();
+		let last: number | null = null;
+		inner.onTickBinded = () => {
+			inner.tickHandle = 0;
+			if (inner.paused || inner._disposed || inner.contextLost) return;
+			const time = song.time;
+			const delta = last === null ? 0 : Math.max(0, time - last);
+			last = time;
+			if (live.level) {
+				const vol = live.level(time);
+				inner.setLowFreqVolume(vol);
+				const step = delta > 0 ? Math.min(1, delta / 120) : 1;
+				inner.smoothedVolume += (vol - inner.smoothedVolume) * step;
+			}
+			inner.flowTime =
+				delta > 0
+					? inner.flowTime + delta * inner.flowSpeed * (1 + 2 * inner.smoothedVolume)
+					: time * inner.flowSpeed;
+			inner.onRedraw(time * inner.flowSpeed, delta);
+			inner.requestTick();
+		};
+		live.background = inner;
 	}
 }
 

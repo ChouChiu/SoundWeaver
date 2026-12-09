@@ -16,7 +16,6 @@ alongside (objects.py: the trace, and the renderer's glides).
 from __future__ import annotations
 
 import multiprocessing
-import os
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -29,6 +28,7 @@ from soundweaver.core.atmos.chunk import init_worker
 from soundweaver.core.atmos.oamd import Frame
 from soundweaver.core.cancel import CancellationToken
 from soundweaver.core.i18n import get_language
+from soundweaver.core.process import available_cpu_count
 
 from . import aspx
 from .frame import ALIGNMENT, EXTRA, FrameDecoder
@@ -39,7 +39,7 @@ from .toc import read_toc
 _STRETCH = 96
 _WARMUP = 16
 _AHEAD = 2
-_WORKERS = max(1, min((os.process_cpu_count() or 1) - 1, 12))
+_WORKERS = max(1, min(available_cpu_count() - 1, 12))
 
 
 @dataclass(slots=True)
@@ -69,17 +69,18 @@ class Stretch:
     stop: int  # one past the last frame kept
 
 
-def plan(frames: list[bytes]) -> list[Stretch]:
+def plan(frames: list[bytes], *, playback: bool = False) -> list[Stretch]:
     """The stretches `frames` is decoded in; a short track is one."""
     if len(frames) < 4 * _STRETCH:
         return [Stretch(0, 0, len(frames))]
     warmup = max(_WARMUP, ALIGNMENT.get(read_toc(frames[0]).frame_length, (0, 4))[1] + 2)
     starts = [0]
-    k = _STRETCH
+    opening = _STRETCH // 2 if playback else _STRETCH
+    k = opening
     while k < len(frames) - _STRETCH // 2:
         if _iframe(frames[k - warmup]):
             starts.append(k)
-            k += _STRETCH
+            k += opening if len(starts) < 5 else _STRETCH
         else:
             k += 1
     stops = [*starts[1:], len(frames)]
@@ -147,12 +148,16 @@ class Parse:
     """
 
     def __init__(
-        self, pool, frames: list[bytes], stretches: list[Stretch], token, here: int = 0
+        self, pool, frames: list[bytes], stretches: list[Stretch], token, here: int = 0,
+        *, prefetch: int | None = None,
     ) -> None:
         """The first `here` stretches are parsed in this process, once the rest are handed out."""
         self.stretches, self.token = stretches, token
         jobs = [(_parse, (frames[s.warm : s.stop], s.start - s.warm)) for s in stretches]
-        self.results = [pool.apply_async(*job) for job in jobs[here:]]
+        stop = len(jobs) if prefetch is None else here + prefetch
+        self._pool = pool
+        self._jobs = jobs if prefetch is not None else []
+        self.results = [pool.apply_async(*job) for job in jobs[here:stop]]
         self.results[:0] = [_Done(fn(*args)) for fn, args in jobs[:here]]
         self.ctrl_delay = ALIGNMENT.get(read_toc(frames[0]).frame_length, (0, 0))[1]
         self.cursors: dict[str, aspx.Cursor] = {}
@@ -161,6 +166,11 @@ class Parse:
         # each frame's own object metadata, None for channels; `delayed` gives decoding's
         self.metadata: list[Frame | None] = []
         self.broken = False  # a frame would not parse, so nothing after it is known
+
+    def queue_through(self, stop: int) -> None:
+        """Queue parse stretches before `stop`, interleaved with render jobs."""
+        jobs = self._jobs[len(self.results):stop]
+        self.results.extend(self._pool.apply_async(*job) for job in jobs)
 
     def take(self, until: int, block: bool) -> bool:
         """Go through the frames before `until`; False if the parsing is not there yet

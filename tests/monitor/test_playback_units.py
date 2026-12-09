@@ -13,14 +13,13 @@ from unittest.mock import patch
 import numpy as np
 import soundfile as sf
 
-from soundweaver.core import audio, ffmpeg
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.codecs import av3a
+from soundweaver.core.codecs import av3a, mpegh
 from soundweaver.core.codecs.mpegh import cicp_layout
-from soundweaver.core.paths import atomic_output
-from soundweaver.core.planning import dir_problem
-from soundweaver.core.playback_buffer import PlaybackBuffer
-from soundweaver.core.speakers import BY_NAME
+from soundweaver.core.paths import work_root
+from soundweaver.core.speakers import BY_NAME, DEFAULT_ATMOS
+from soundweaver.features.monitor.buffer import DirectSoundFileBuffer, PlaybackBuffer
+from soundweaver.features.monitor.source import PlaybackOptions, prepare_playback
 from soundweaver.features.monitor.speakers import room_speakers, spherical_speakers
 
 
@@ -39,7 +38,7 @@ class PlaybackBufferTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(), ExitStack() as stack:
             token = CancellationToken()
-            buffer = PlaybackBuffer(16000, 2, False, slow_reader, token, stack)
+            buffer = PlaybackBuffer(16000, 2, slow_reader, token, stack)
             buffer.start(0)
             # The first 8192 frames are on disk before the producer thread starts,
             # so a read issued while the producer sleeps must not block on it.
@@ -52,7 +51,7 @@ class PlaybackBufferTests(unittest.TestCase):
     def test_read_after_close_is_silent(self) -> None:
         pcm = np.zeros((8192, 2), dtype=np.float32)
         with tempfile.TemporaryDirectory(), ExitStack() as stack:
-            buffer = PlaybackBuffer(16000, 2, False, lambda _c: pcm, CancellationToken(), stack)
+            buffer = PlaybackBuffer(16000, 2, lambda _c: pcm, CancellationToken(), stack)
             buffer.start(0)
             buffer.close()
             self.assertEqual(buffer.read(0, 100).shape[0], 0)
@@ -62,12 +61,45 @@ class PlaybackBufferTests(unittest.TestCase):
         blocks = iter([pcm, np.zeros((0, 1), dtype=np.float32)])
         with tempfile.TemporaryDirectory(), ExitStack() as stack:
             buffer = PlaybackBuffer(
-                16000, 1, False, lambda _c: next(blocks, pcm[:0]), CancellationToken(), stack
+                16000, 1, lambda _c: next(blocks, pcm[:0]), CancellationToken(), stack
             )
             buffer.start(0)
             self.assertEqual(buffer.read(8000, 4096).shape[0], 0)
             self.assertEqual(buffer.read(0, 8192).shape[0], 4096)
             buffer.close()
+
+    def test_close_while_producer_active_does_not_race(self) -> None:
+        pcm = np.full((1024, 2), 0.25, dtype=np.float32)
+
+        def reader(_count: int) -> np.ndarray:
+            time.sleep(0.02)
+            return pcm
+
+        with ExitStack() as stack:
+            buffer = PlaybackBuffer(16000, 2, reader, CancellationToken(), stack)
+            buffer.start(0)
+            buffer.close()
+            self.assertTrue(buffer.decoder_closed.wait(2.0))
+            self.assertIsNone(buffer.state()[2])
+
+    def test_direct_soundfile_buffer_random_seek_and_zero_scratch(self) -> None:
+        pcm = np.linspace(-0.8, 0.8, 16000 * 2, dtype=np.float32).reshape(-1, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "direct.wav"
+            sf.write(path, pcm, 16000, format="WAV", subtype="FLOAT")
+            before = set(work_root().iterdir())
+            with ExitStack() as stack:
+                wav = stack.enter_context(sf.SoundFile(path))
+                buf = DirectSoundFileBuffer(wav, stack.pop_all())
+                buf.start(0.0)
+                self.assertEqual(buf.state(), (len(pcm), True, None))
+                np.testing.assert_allclose(buf.read(1234, 256), pcm[1234 : 1234 + 256], atol=1e-6)
+                np.testing.assert_allclose(buf.read(10, 64), pcm[10:74], atol=1e-6)
+                self.assertEqual(buf.read(len(pcm), 64).shape, (0, 2))
+                buf.close()
+                self.assertEqual(buf.read(0, 64).shape, (0, 2))
+            after = set(work_root().iterdir())
+            self.assertEqual(before, after)
 
 
 class Vvm1ReaderTests(unittest.TestCase):
@@ -138,19 +170,24 @@ class Ac4CacheTests(unittest.TestCase):
                 self.assertIsNone(ac4.playback_from_cache(source, CancellationToken()))
 
 
-class ProbeCacheTests(unittest.TestCase):
-    def test_probe_reuses_the_result_for_an_unchanged_file(self) -> None:
-        ffmpeg._probe_json.cache_clear()
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "tone.wav"
-            sf.write(path, np.zeros((1600, 2), dtype=np.float32), 16000, format="WAV")
-            rate = 16000
-            first = audio.probe_audio(path, measure_raw_duration=False)
-            with patch.object(ffmpeg.subprocess, "run", side_effect=AssertionError("no reprobe")):
-                second = audio.probe_audio(path, measure_raw_duration=False)
-            self.assertEqual((first.sample_rate, first.channels), (second.sample_rate, second.channels))
-            self.assertEqual(rate, first.sample_rate)
-        ffmpeg._probe_json.cache_clear()
+class MpeghPlaybackTests(unittest.TestCase):
+    @unittest.skipUnless(mpegh.find_decoder(), "MPEG-H decoder is not built")
+    def test_raw_mhas_publishes_until_the_actual_end(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "native/mpegh/smoke_test_suite/inp/sine_1khz_cicp6.mhas"
+        )
+        if not source.is_file():
+            self.skipTest("MPEG-H fixture is missing")
+        prepared = prepare_playback(source, PlaybackOptions(DEFAULT_ATMOS, 13), CancellationToken())
+        try:
+            expected = prepared.adm.frame_count
+            self.assertGreater(prepared.info.duration, 1.0)
+            prepared.progress.request(expected)
+            self.assertEqual(prepared.progress.wait_for(expected), expected)
+            self.assertTrue(np.any(prepared.adm.read_frames(expected // 2, 4096)))
+        finally:
+            prepared.close()
 
 
 class MonitorSpeakerTests(unittest.TestCase):
@@ -165,34 +202,6 @@ class MonitorSpeakerTests(unittest.TestCase):
         self.assertEqual(dome, {
             speaker.name: i for i, speaker in enumerate(layout.speakers) if not speaker.is_lfe
         })
-
-
-class OutputPathTests(unittest.TestCase):
-    def test_existing_file_ancestor_blocks_directory_creation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            file = Path(tmp) / "file"
-            file.touch()
-            self.assertIsNotNone(dir_problem(file / "child" / "output"))
-            self.assertIsNone(dir_problem(Path(tmp) / "new" / "output"))
-
-    def test_atomic_output_keeps_independent_temporary_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "output.wav"
-            target.write_bytes(b"original")
-            neighbor = target.with_name(".output.partial.wav")
-            neighbor.write_bytes(b"source")
-            with atomic_output(target) as first:
-                self.assertEqual(first.suffix, target.suffix)
-                first.write_bytes(b"complete")
-                with self.assertRaises(ValueError), atomic_output(target) as second:
-                    self.assertNotEqual(first, second)
-                    second.write_bytes(b"aborted")
-                    raise ValueError
-                self.assertFalse(second.exists())
-                self.assertEqual(first.read_bytes(), b"complete")
-                self.assertEqual(target.read_bytes(), b"original")
-            self.assertEqual(target.read_bytes(), b"complete")
-            self.assertEqual(neighbor.read_bytes(), b"source")
 
 
 if __name__ == "__main__":

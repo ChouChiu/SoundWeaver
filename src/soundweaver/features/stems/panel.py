@@ -19,6 +19,7 @@ from soundweaver.features.stems.pipeline import CROSSOVER_RANGE, DEFAULT_CROSSOV
 from soundweaver.features.stems.service import adm_target, av3a_target, split_step
 from soundweaver.ui import fluent, widgets
 from soundweaver.ui.feature import FeaturePanel
+from soundweaver.ui.track_list import select_all_row
 
 COLUMNS = 3
 
@@ -68,7 +69,7 @@ class StemsPanel(FeaturePanel):
         self.grid.setHorizontalSpacing(widgets.PAIR_GAP // 2)
         self.grid.setVerticalSpacing(widgets.ROW_SPACING)
         self.info = widgets.hint_label(wrap=False)
-        buttons = widgets.select_all_row(self._check_all, self.info)
+        buttons = select_all_row(self._check_all, self.info)
         stems = QVBoxLayout()
         stems.addLayout(self.grid)
         stems.addLayout(buttons)

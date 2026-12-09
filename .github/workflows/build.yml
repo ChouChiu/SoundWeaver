@@ -59,6 +59,7 @@ jobs:
             --name soundweaver \
             --paths src \
             --exclude-module tkinter \
+            --add-data "src/soundweaver/assets/soundweaver.svg:soundweaver/assets" \
             --add-data "src/soundweaver/locales:soundweaver/locales" \
             --add-data "renderer/dist:renderer/dist" \
             src/soundweaver/__main__.py
@@ -67,6 +68,7 @@ jobs:
         run: |
           test -f dist/soundweaver/${{ matrix.exe }}
           test -f dist/soundweaver/_internal/renderer/dist/render.mjs
+          test -f dist/soundweaver/_internal/soundweaver/assets/soundweaver.svg
           test -f dist/soundweaver/_internal/soundweaver/locales/zh_cn.json
           test -f dist/soundweaver/_internal/soundweaver/locales/en.json
           test -f dist/soundweaver/_internal/soundweaver/locales/zh_tw.json

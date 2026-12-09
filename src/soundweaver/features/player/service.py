@@ -51,6 +51,9 @@ class PlayerSpec:
     seed: int = 1
     light_wave: bool = False
     beat: bool = True
+    palette_algorithm: str = "auto"
+    vertical_cover: str = "auto"
+    mask_obscene: str = ""
     # lyrics; font weight 0 keeps AMLL's own
     font_families: tuple[str, ...] = ()
     font_weight: int = 0
@@ -110,6 +113,8 @@ def player_args(spec: PlayerSpec, duration: float | None) -> list[str]:
         "--fps", str(spec.fps), "--codec", spec.codec, "--crf", str(spec.quality),
         "--background", spec.background, "--flow-speed", f"{spec.flow_speed / 100:g}",
         "--render-scale", f"{spec.render_scale / 100:g}", "--color", spec.color, "--seed", str(spec.seed),
+        "--palette-algorithm", spec.palette_algorithm, "--vertical-cover", spec.vertical_cover,
+        "--mask-obscene", spec.mask_obscene,
         "--font-weight", str(spec.font_weight), "--letter-spacing", f"{spec.letter_spacing / 100:g}",
         "--lyric-size", spec.lyric_size, "--word-fade", f"{max(spec.word_fade, 1) / 100:g}",
         "--controls", spec.controls, "--ui-scale", f"{spec.ui_scale / 100:g}",
@@ -182,7 +187,7 @@ def render_player_video(
             on_status(t("step.decode_ac4"))
             audio = ac4.decoded_path(audio, token)
         args += ["--audio", str(audio), "--audio-mode", spec.audio_mode]
-        if spec.beat and spec.background == "mesh":
+        if spec.beat and spec.background in ("mesh", "titanium"):
             args.append("--beat")
     with atomic_output(output) as partial:
         run_renderer(

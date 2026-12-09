@@ -18,7 +18,7 @@ import "@applemusic-like-lyrics/core/style.css";
 import "@applemusic-like-lyrics/react-full/style.css";
 import "./player.css";
 
-import type { LyricLine } from "@applemusic-like-lyrics/core";
+import type { LyricLine, MaskObsceneWordsMode } from "@applemusic-like-lyrics/core";
 import {
 	AudioQualityType,
 	CSS_BACKGROUND_RENDERER_ID,
@@ -64,6 +64,9 @@ import {
 	showMusicNameAtom,
 	showRemainingTimeAtom,
 	showVolumeControlAtom,
+	titaniumRendererOptionsAtom,
+	type VerticalCoverLayout,
+	verticalCoverLayoutAtom,
 } from "@applemusic-like-lyrics/react-full";
 import { parseTTML } from "@applemusic-like-lyrics/ttml";
 import { createStore, Provider } from "jotai";
@@ -81,6 +84,7 @@ import {
 	TimedIsolationRenderer,
 	TimedLyricPlayer,
 	TimedMeshRenderer,
+	TimedTitaniumRenderer,
 } from "./timed";
 import { motionReady, seekMotion, setMotion } from "./motion";
 import { KeyedError } from "../shared/errors";
@@ -161,10 +165,21 @@ function configure(options: PlayerOptions, cover: string | null): void {
 			? TimedMeshRenderer
 			: options.background === "isolation"
 				? TimedIsolationRenderer
-				: CSS_BACKGROUND_RENDERER_ID;
+				: options.background === "titanium"
+					? TimedTitaniumRenderer
+					: CSS_BACKGROUND_RENDERER_ID;
 	set(lyricBackgroundRendererAtom, { renderer: background } as never);
 	set(cssBackgroundPropertyAtom, options.background === "none" ? "transparent" : options.color);
-	set(isolationRendererOptionsAtom, (prev) => ({ ...prev, lightWave: options.lightWave }));
+	set(isolationRendererOptionsAtom, (prev) => ({
+		...prev,
+		lightWave: options.lightWave,
+		paletteAlgorithm: options.paletteAlgorithm,
+	}));
+	set(titaniumRendererOptionsAtom, (prev) => ({
+		...prev,
+		paletteAlgorithm: options.paletteAlgorithm,
+	}));
+	set(verticalCoverLayoutAtom, options.verticalCover as VerticalCoverLayout);
 	set(lyricBackgroundRenderScaleAtom, backgroundScale(options.renderScale));
 	// the renderer draws on every frame anyway; no frame skipping of its own
 	set(lyricBackgroundFPSAtom, 1000);
@@ -282,6 +297,7 @@ window.player = {
 				</Provider>,
 			),
 		);
+		live.lyrics?.setMaskObsceneWords(options.maskObscene as MaskObsceneWordsMode);
 		show(0);
 		// a render error unmounts everything and is only reported, never thrown here
 		if (!document.getElementById("root")!.childElementCount) {

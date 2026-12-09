@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import unittest
+from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,13 +16,18 @@ SRC = ROOT / "src" / "soundweaver"
 
 def _imported_modules(py_file: Path) -> set[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    package = ".".join(py_file.parent.relative_to(SRC.parent).parts)
     mods: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mods.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mods.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                module = resolve_name("." * node.level + module, package)
+            mods.add(module)
+            mods.update(f"{module}.{alias.name}" for alias in node.names)
     return mods
 
 
@@ -88,6 +94,10 @@ class ArchitectureTests(unittest.TestCase):
             for name in ("service.py", "planner.py")
             for py in (SRC / "features").rglob(name)
         ]
+        paths.extend(
+            SRC / "features" / "monitor" / name
+            for name in ("__init__.py", "buffer.py", "mix.py", "source.py")
+        )
         violations = [
             f"{py.relative_to(ROOT)} -> {module}"
             for py in paths
@@ -110,7 +120,6 @@ class ArchitectureTests(unittest.TestCase):
             self.skipTest("native binaries not built; run scripts/build_native.py")
         for name in engines:
             p = bin_dir / (name + (".exe" if os.name == "nt" else ""))
-            self.assertTrue(p.is_file(), f"Missing native binary: {p}")
             self.assertTrue(os.access(p, os.X_OK), f"Binary not executable: {p}")
         self.assertTrue((bin_dir / "model.bin").is_file())
 

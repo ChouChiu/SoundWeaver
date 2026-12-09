@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QVBoxLayout
@@ -36,9 +37,12 @@ from soundweaver.features.player.service import (
     render_player_video,
 )
 from soundweaver.ui import fluent, widgets
+from soundweaver.ui.background import Latest
 from soundweaver.ui.feature import FeaturePanel
 from soundweaver.ui.fonts import FontList
-from soundweaver.ui.video_preview import VideoPreview
+
+if TYPE_CHECKING:
+    from soundweaver.features.player.video_preview import VideoPreview
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +71,8 @@ class PlayerPanel(FeaturePanel):
         self._project: Project | None = None
         self._job: PreviewJob | None = None
         self._dialog: VideoPreview | None = None
+        self._codec_probe = Latest(self)
+        self._codec_user_picked = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -118,13 +124,17 @@ class PlayerPanel(FeaturePanel):
             "hevc_nvenc": t("option.encoder.nvenc_hevc"),
             "vp9": t("option.encoder.vp9"),
         }
-        # a first start takes the GPU encoder where there is one; after that the saved choice
-        codec = d.codec if settings.contains("pl_codec") else default_codec()
+        # Use the default software codec at startup; probe hardware encoders asynchronously on first run.
+        has_saved_codec = settings.contains("pl_codec")
+        codec = d.codec
         self.codec = self.combo("pl_codec", codecs_labels, codec)
         self.codec.setToolTip(t("player.codec_tip"))
         self.quality = self.spin("pl_quality", 0, 63, DEFAULT_QUALITY[codec])
         self.quality.setToolTip(t("player.quality_tip"))
+        self.codec.activated.connect(self._mark_codec_picked)
         self.codec.currentIndexChanged.connect(self._codec_changed)
+        if not has_saved_codec:
+            self._codec_probe.run(default_codec, self._apply_probed_codec)
         audio_modes_labels = {
             "encode": t("option.audio_mode.encode"),
             "copy": t("option.audio_mode.copy"),
@@ -155,6 +165,15 @@ class PlayerPanel(FeaturePanel):
         }
         self.album_mode = self.combo("pl_album_mode", album_modes_labels, "tracks")
         self.album_mode.setToolTip(t("player.album_mode_tip"))
+        vertical_cover_labels = {
+            "auto": t("option.vertical_cover.auto"),
+            "force-normal": t("option.vertical_cover.force_normal"),
+            "force-immersive": t("option.vertical_cover.force_immersive"),
+        }
+        self.vertical_cover = self.combo(
+            "pl_vertical_cover", vertical_cover_labels, d.vertical_cover,
+            t("player.vertical_cover_tip"),
+        )
         self.ui_scale = self.spin("pl_ui_scale", 0, 800, d.ui_scale, " %", step=25)
         self.ui_scale.setSpecialValueText(t("option.auto"))
         self.ui_scale.setToolTip(t("player.ui_scale_tip"))
@@ -165,7 +184,7 @@ class PlayerPanel(FeaturePanel):
                 (t("label.encoder"), self.codec, t("label.quality"), self.quality),
                 (t("label.audio"), widgets.hbox(self.audio_mode, self.audio_track), t("label.ui_scale"), self.ui_scale),
                 (t("label.speed"), widgets.hbox(self.fast_capture, self.supersample), None, None),
-                (t("label.album_mode_label"), self.album_mode, None, None),
+                (t("label.album_mode_label"), self.album_mode, t("label.vertical_cover"), self.vertical_cover),
             ]),
         )  # fmt: skip
 
@@ -173,6 +192,7 @@ class PlayerPanel(FeaturePanel):
         bg_labels = {
             "mesh": t("option.bg.mesh"),
             "isolation": t("option.bg.isolation"),
+            "titanium": t("option.bg.titanium"),
             "solid": t("option.bg.solid"),
             "none": t("option.bg.none"),
         }
@@ -185,6 +205,14 @@ class PlayerPanel(FeaturePanel):
         self.bg_color = self.color("pl_color", d.color, t("player.pick_bg_color"))
         self.seed = self.spin("pl_seed", 0, 999999, d.seed)
         self.seed.setToolTip(t("player.seed_tip"))
+        palette_labels = {
+            "auto": t("option.palette.auto"),
+            "kmeans": t("option.palette.kmeans"),
+            "octtree": t("option.palette.octtree"),
+        }
+        self.palette_algorithm = self.combo(
+            "pl_palette", palette_labels, d.palette_algorithm, t("player.palette_tip")
+        )
         self.light_wave = self.check(
             "pl_light_wave", t("player.light_wave"), d.light_wave, t("player.light_wave_tip")
         )
@@ -199,7 +227,8 @@ class PlayerPanel(FeaturePanel):
             widgets.SettingsGrid([
                 (t("label.renderer"), self.background, t("label.color"), self.bg_color),
                 (t("label.flow_speed"), self.flow, t("label.render_scale"), self.render_scale),
-                (t("label.random_seed"), self.seed, None, widgets.hbox(self.beat, self.light_wave)),
+                (t("label.random_seed"), self.seed, t("label.palette_algorithm"), self.palette_algorithm),
+                ("", widgets.hbox(self.beat, self.light_wave), None, None),
             ]),
         )  # fmt: skip
 
@@ -244,13 +273,21 @@ class PlayerPanel(FeaturePanel):
             t("player.instrumental_default_text"),
         )
         self.instrumental.setToolTip(t("player.instrumental_tip"))
+        mask_labels = {
+            "": t("option.mask_obscene.disabled"),
+            "partial-mask": t("option.mask_obscene.partial"),
+            "full-mask": t("option.mask_obscene.full"),
+        }
+        self.mask_obscene = self.combo(
+            "pl_mask_obscene", mask_labels, d.mask_obscene, t("player.mask_obscene_tip")
+        )
         return widgets.section(
             t("section.lyrics"),
             widgets.SettingsGrid([
                 (t("label.font_size"), self.lyric_size, t("label.font_weight"), self.font_weight),
                 (t("label.letter_spacing"), self.letter_spacing, t("label.word_fade"), self.word_fade),
                 (t("label.right_padding"), self.lyric_padding, None, widgets.hbox(self.balance)),
-                (t("label.instrumental"), self.instrumental, None, None),
+                (t("label.instrumental"), self.instrumental, t("label.mask_obscene"), self.mask_obscene),
                 (t("label.effects"), widgets.hbox(self.blur, self.scale, self.spring), None, None),
                 (t("label.content"), widgets.hbox(self.translation, self.romanization, self.swap, self.bg_vocals,
                                      self.filter_credits),
@@ -299,6 +336,16 @@ class PlayerPanel(FeaturePanel):
             ]),
         )  # fmt: skip
 
+    def _mark_codec_picked(self) -> None:
+        self._codec_user_picked = True
+
+    def _apply_probed_codec(self, result: object) -> None:
+        if not isinstance(result, str) or self._codec_user_picked or self.settings.contains("pl_codec"):
+            return
+        index = self.codec.findData(result)
+        if index >= 0 and index != self.codec.currentIndex():
+            self.codec.setCurrentIndex(index)
+
     def _quality_range(self) -> None:
         # NVENC reads CQ 0 as "automatic", not as the best quality
         self.quality.setRange(*QUALITY_RANGE.get(self.codec.currentData(), (0, 51)))
@@ -310,12 +357,13 @@ class PlayerPanel(FeaturePanel):
 
     def _sync_enabled(self) -> None:
         bg = self.background.currentData()
-        webgl = bg in ("mesh", "isolation")
+        webgl = bg in ("mesh", "isolation", "titanium")
         for w in (self.flow, self.render_scale, self.seed):
             w.setEnabled(webgl)
         self.bg_color.setEnabled(bg == "solid")
-        self.beat.setEnabled(bg == "mesh")
+        self.beat.setEnabled(bg in ("mesh", "titanium"))
         self.light_wave.setEnabled(bg == "isolation")
+        self.palette_algorithm.setEnabled(bg in ("isolation", "titanium"))
         self.volume.setEnabled(self.show_volume.isChecked())
         self.quality_tag.setEnabled(self.show_tag.isChecked())
         self.audio_track.setEnabled(self.audio_mode.currentData() != "none")
@@ -389,6 +437,9 @@ class PlayerPanel(FeaturePanel):
             seed=self.seed.value(),
             light_wave=self.light_wave.isChecked(),
             beat=self.beat.isChecked(),
+            palette_algorithm=self.palette_algorithm.currentData(),
+            vertical_cover=self.vertical_cover.currentData(),
+            mask_obscene=self.mask_obscene.currentData(),
             font_families=tuple(self.fonts.families()),
             font_weight=self.font_weight.value(),
             letter_spacing=self.letter_spacing.value(),
@@ -502,6 +553,8 @@ class PlayerPanel(FeaturePanel):
             return
         self._set_preview_status("")
         if self._dialog is None:
+            from soundweaver.features.player.video_preview import VideoPreview
+
             self._dialog = VideoPreview(self.window())
         self._dialog.play(path)
 

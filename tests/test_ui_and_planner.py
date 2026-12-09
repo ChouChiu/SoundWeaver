@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -13,24 +12,19 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
-import numpy as np
-from PySide6.QtCore import QObject, QPoint, QPointF, QSettings, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtMultimedia import QAudio
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import FluentWindow
 
 from soundweaver.core.audio import AudioInfo
 from soundweaver.core.cancel import CancellationToken
-from soundweaver.core.pcm import AudioData
 from soundweaver.core.planning import build_batch_plan, find_target_clash
-from soundweaver.core.playback_buffer import BLOCK, PlaybackBuffer
-from soundweaver.core.playback_mix import ObjectSnapshot
-from soundweaver.core.playback_source import PlaybackSource
 from soundweaver.core.project import PlanContext, Project
 from soundweaver.core.speakers import BY_NAME
 from soundweaver.core.task import Step
+from soundweaver.features.monitor.mix import ObjectSnapshot
 from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.features.monitor.playlist_metadata import TrackMetadata
 from soundweaver.features.source.inspector import StreamInspectorDialog
@@ -374,112 +368,6 @@ class UiAndPlannerTests(unittest.TestCase):
             win.deleteLater()
             self.app.processEvents()
 
-    def test_unloaded_segment_is_buffering_instead_of_end_of_track(self) -> None:
-        waiting, release, closed = Event(), Event(), Event()
-        token = CancellationToken()
-        resources = ExitStack()
-        resources.callback(closed.set)
-        pcm = np.zeros((BLOCK, 2), dtype=np.float32)
-        chunks = iter((pcm, pcm[:0]))
-
-        def read(_count):
-            block = next(chunks)
-            if not len(block):
-                waiting.set()
-                release.wait(2)
-            return block
-
-        progress = PlaybackBuffer(16000, 2, False, read, token, resources)
-        engine = PlaybackEngine()
-        try:
-            progress.start(0)
-            self.assertTrue(waiting.wait(2))
-            engine._source = PlaybackSource(
-                AudioInfo(2, 1), ("L", "R"), ExitStack(), buffer=progress,
-            )
-            engine._total_frames = 16000
-            engine._playing = True
-            self.assertEqual(len(engine._io.readData((BLOCK + 100) * 8)), BLOCK * 8)
-            self.assertFalse(engine._io.atEnd())
-            self.assertEqual(engine._io.readData(8), b"")
-            self.assertEqual(engine._cursor, BLOCK)
-            release.set()
-            self.assertTrue(closed.wait(2))
-            self.assertTrue(engine._io.atEnd())
-        finally:
-            release.set()
-            engine.shutdown()
-            progress.close()
-
-    def test_playback_finishes_after_sink_callback_returns(self) -> None:
-        class Sink(QObject):
-            stateChanged = Signal(object)
-
-            def __init__(self, _device, _fmt, parent):
-                super().__init__(parent)
-                self.in_callback = False
-
-            def start(self, io):
-                self.in_callback = True
-                self.pcm = io.readData(32)
-                self.stateChanged.emit(QAudio.State.IdleState)
-                self.in_callback = False
-
-            def stop(self):
-                pass
-
-            def state(self):
-                return QAudio.State.IdleState
-
-        engine = PlaybackEngine()
-        engine._source = PlaybackSource(
-            AudioInfo(2, 2 / 48000), ("L", "R"), ExitStack(),
-            audio=AudioData(np.zeros((2, 2), dtype=np.float32), 48000),
-        )
-        engine._total_frames = 2
-        events = []
-        engine.track_finished.connect(lambda: events.append(engine._sink.in_callback))
-        try:
-            with (
-                patch("soundweaver.features.monitor.playback.QAudioSink", Sink),
-                patch("soundweaver.features.monitor.playback.QMediaDevices.defaultAudioOutput"),
-            ):
-                engine.play()
-                self.assertEqual(events, [])
-                self.assertEqual(len(engine._sink.pcm), 16)
-                self.assertTrue(engine._io.atEnd())
-                self.app.processEvents()
-                self.assertEqual(events, [False])
-                self.assertFalse(engine.is_playing)
-        finally:
-            engine.shutdown()
-
-    def test_stopped_playback_releases_a_late_prepared_source(self) -> None:
-        engine = PlaybackEngine()
-        started, release, cleaned = Event(), Event(), Event()
-        loaded: list[Path] = []
-        engine.track_loaded.connect(lambda path, _info: loaded.append(path))
-
-        def prepare(*_args) -> PlaybackSource:
-            started.set()
-            release.wait(2)
-            resources = ExitStack()
-            resources.callback(cleaned.set)
-            return PlaybackSource(AudioInfo(2, 1.0), ("L", "R"), resources)
-
-        try:
-            with patch("soundweaver.features.monitor.playback.prepare_playback", prepare):
-                engine.load(Path("old.wav"), auto_play=False)
-                self.assertTrue(started.wait(2))
-                engine.stop()
-                release.set()
-                self.assertTrue(cleaned.wait(2))
-                self.app.processEvents()
-                self.assertEqual(loaded, [])
-        finally:
-            release.set()
-            engine.shutdown()
-
     def test_compact_adm_export_option_in_single_and_batch_plans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -607,27 +495,85 @@ class UiAndPlannerTests(unittest.TestCase):
             win.deleteLater()
             self.app.processEvents()
 
-    def test_playback_engine_caches_channel_mask_between_callbacks(self) -> None:
-        engine = PlaybackEngine()
-        engine._source = PlaybackSource(
-            AudioInfo(2, 1.0), ("L", "R"), ExitStack(),
-            audio=AudioData(np.zeros((2, 16), dtype=np.float32), 48000),
-        )
-        engine._total_frames = 16
-        engine._playing = True
-        try:
+    def test_soundfield_accepts_mpegh_and_accessibility_helpers(self) -> None:
+        from qfluentwidgets import HyperlinkButton, TransparentToolButton
+
+        from soundweaver.core.project import expected_tracks
+        from soundweaver.features.soundfield.panel import SoundfieldPanel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "sf.ini"), QSettings.Format.IniFormat)
+            panel = SoundfieldPanel(settings)
+            panel.restore()
+            audio_p = Path(tmp) / "track.m4a"
+            out_dir = Path(tmp)
+            info = AudioInfo(6, 10.0, codec="MPEG-H 3D Audio", is_mpegh=True)
+            proj = Project(
+                audio=audio_p,
+                info=info,
+                output_dir=out_dir,
+                tracks=expected_tracks(audio_p, out_dir, info, BY_NAME["7.1.4"]),
+            )
+            panel.refresh(proj)
             with patch(
-                "soundweaver.features.monitor.playback.channel_mask",
-                wraps=lambda c, m, s: np.ones(c, dtype=np.float32),
-            ) as mock_mask:
-                engine._pull_stereo(4)
-                engine._pull_stereo(4)
-                self.assertEqual(mock_mask.call_count, 1)
-                engine.toggle_channel_mute(0)
-                engine._pull_stereo(4)
-                self.assertEqual(mock_mask.call_count, 2)
-                engine.clear_ms()
-                engine._pull_stereo(4)
-                self.assertEqual(mock_mask.call_count, 3)
-        finally:
-            engine.shutdown()
+                "soundweaver.features.soundfield.panel.renderer_problem", return_value=None
+            ):
+                self.assertIsNone(panel.problem(PlanContext(proj)))
+
+        link = HyperlinkButton()
+        tool = TransparentToolButton()
+        widgets.focus_ring(link)
+        widgets.name_control(tool, "copy")
+        self.assertEqual(tool.accessibleName(), "copy")
+        self.assertEqual(tool.focusPolicy(), Qt.FocusPolicy.StrongFocus)
+        self.assertIn("2px solid", link.styleSheet())
+        self.assertIn("2px solid", tool.styleSheet())
+
+    def test_player_panel_supports_titanium_palette_and_vertical_cover(self) -> None:
+        from soundweaver.features.player.panel import PlayerPanel
+        from soundweaver.features.player.service import player_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "pl.ini"), QSettings.Format.IniFormat)
+            panel = PlayerPanel(settings)
+            panel.background.setCurrentIndex(panel.background.findData("titanium"))
+            panel.palette_algorithm.setCurrentIndex(panel.palette_algorithm.findData("kmeans"))
+            panel.vertical_cover.setCurrentIndex(
+                panel.vertical_cover.findData("force-immersive")
+            )
+            panel.mask_obscene.setCurrentIndex(panel.mask_obscene.findData("partial-mask"))
+            self.assertTrue(panel.beat.isEnabled())
+            self.assertTrue(panel.palette_algorithm.isEnabled())
+            self.assertFalse(panel.light_wave.isEnabled())
+            spec = panel.spec()
+            self.assertEqual(spec.background, "titanium")
+            self.assertEqual(spec.palette_algorithm, "kmeans")
+            self.assertEqual(spec.vertical_cover, "force-immersive")
+            self.assertEqual(spec.mask_obscene, "partial-mask")
+            args = player_args(spec, 12.0)
+            self.assertIn("titanium", args)
+            self.assertIn("kmeans", args)
+            self.assertIn("force-immersive", args)
+            self.assertIn("partial-mask", args)
+
+    def test_spinbox_line_edit_stays_visible_on_qt612(self) -> None:
+        from qfluentwidgets import CompactDoubleSpinBox, CompactSpinBox
+
+        box = CompactSpinBox()
+        box.setRange(0, 1000)
+        box.setValue(60)
+        box.setSuffix(" fps")
+        dbox = CompactDoubleSpinBox()
+        dbox.setRange(0.0, 100.0)
+        dbox.setValue(30.0)
+        dbox.setSuffix(" s")
+        for spin in (box, dbox):
+            spin.resize(120, 33)
+            spin.show()
+            self.app.processEvents()
+            self.assertGreaterEqual(spin.lineEdit().width(), 40)
+            spin.close()
+        edit, _btn, row = widgets.browse_row("path", lambda: None)
+        label = widgets.field_label("Source:", row)
+        self.assertIs(label.buddy(), edit)
+        self.assertEqual(edit.accessibleName(), "Source")

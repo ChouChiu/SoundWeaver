@@ -289,6 +289,19 @@ def _symbols(cb: int) -> tuple[tuple[int, ...], ...]:
     return tuple(out)
 
 
+@cache
+def _sign_variants(cb: int) -> tuple[tuple[tuple[int, ...], ...], ...]:
+    """For each symbol, index signed tuples by their bits in transmission order."""
+    rows = []
+    for magnitudes in _symbols(cb):
+        variants = [()]
+        for q in magnitudes:
+            values = (q, -q) if q else (0,)
+            variants = [(*prefix, value) for prefix in variants for value in values]
+        rows.append(tuple(variants))
+    return tuple(rows)
+
+
 def _ext_decode(b: BitReader) -> int:
     """Pseudocode 20."""
     n = 0
@@ -297,31 +310,60 @@ def _ext_decode(b: BitReader) -> int:
     return (1 << (n + 4)) + b.read(n + 4)
 
 
+# Codebook 11 uses at most 12 Huffman bits and two sign bits.
+_ESCAPE_PREFIX_BITS = 14
+
+
+@cache
+def _escape_prefixes() -> list[tuple[int, int, int]]:
+    """Resolve a codebook 11 symbol and both signs in one prefix lookup."""
+    lengths, codes = CODEBOOKS["ASF_HCB_11"]
+    table = [(0, 0, 0)] * (1 << _ESCAPE_PREFIX_BITS)
+    variants = _sign_variants(ESCAPE_CODEBOOK)
+    for length, code, pairs in zip(lengths, codes, variants, strict=True):
+        sign_bits = (len(pairs) - 1).bit_length()
+        used = length + sign_bits
+        suffix = _ESCAPE_PREFIX_BITS - used
+        span = 1 << suffix
+        for pattern, (first, second) in enumerate(pairs):
+            start = ((code << sign_bits) | pattern) << suffix
+            table[start : start + span] = [(used, first, second)] * span
+    assert all(used for used, _, _ in table), "incomplete ASF escape codebook"
+    return table
+
+
 def _read_lines(b: BitReader, cb: int, out: np.ndarray, start: int, stop: int) -> None:
     dim, unsigned, _, _ = _CODEBOOKS[cb]
-    hcb = huffman(f"ASF_HCB_{cb}")
-    symbols = _symbols(cb)
-    k = start
-    if not unsigned:
-        for sym in hcb.decode_run(b, (stop - start) // dim):
-            out[k : k + dim] = symbols[sym]
-            k += dim
-        return
     if cb != ESCAPE_CODEBOOK:
-        count = -(-(stop - start) // dim)
-        out[start : start + count * dim] = hcb.decode_signed(b, count, symbols)
+        hcb = huffman(f"ASF_HCB_{cb}")
+        if unsigned:
+            count = -(-(stop - start) // dim)
+            out[start : start + count * dim] = hcb.decode_signed(b, count, _sign_variants(cb))
+        else:
+            symbols = _symbols(cb)
+            k = start
+            for sym in hcb.decode_run(b, (stop - start) // dim):
+                out[k : k + dim] = symbols[sym]
+                k += dim
         return
-    decode, read = hcb.decode, b.read
-    while k < stop:
-        lines = symbols[decode(b)]
-        for i, q in enumerate(lines):
-            if q and read(1):
-                lines = (*lines[:i], -q, *lines[i + 1:])
-        lines = tuple(
-            (_ext_decode(b) if q > 0 else -_ext_decode(b)) if abs(q) == 16 else q for q in lines
-        )
-        out[k : k + dim] = lines
-        k += dim
+    prefixes = _escape_prefixes()
+    peek, skip = b.peek, b.skip
+    quantized: list[int] = []
+    for _ in range(start, stop, dim):
+        used, first, second = prefixes[peek(_ESCAPE_PREFIX_BITS)]
+        skip(used)
+        # Extensions follow both signs, in the order of the two magnitudes.
+        if first == 16:
+            first = _ext_decode(b)
+        elif first == -16:
+            first = -_ext_decode(b)
+        if second == 16:
+            second = _ext_decode(b)
+        elif second == -16:
+            second = -_ext_decode(b)
+        quantized.append(first)
+        quantized.append(second)
+    out[start : start + len(quantized)] = quantized
 
 
 @cache

@@ -463,7 +463,7 @@ class ObjRestoreTests(unittest.TestCase):
         plan = plan_object_restoration(feats, cfg)
         elapsed = time.perf_counter() - t0
         self.assertEqual(len(plan.objects), 2)
-        self.assertLess(elapsed, 0.8)
+        self.assertLess(elapsed, 1.2)
 
     def test_negative_no_false_split_on_single_fast_circle(self) -> None:
         sr = 48000

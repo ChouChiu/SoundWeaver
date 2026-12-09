@@ -1,7 +1,7 @@
 """An MSB-first bit reader with the variable-length integers of TS 102 366 and TS 103 420.
 
-The bits are held as one Python integer, so a read of any width is a shift and
-a mask instead of a loop over single bits.
+Short lookaheads use the bytes they touch. A packed integer serves wider reads
+and the batched Huffman decoders.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ class BitstreamError(ValueError):
 
 
 class BitReader:
-    __slots__ = ("_limit", "_value", "end", "pos")
+    __slots__ = ("_data", "_limit", "_start", "_value", "end", "pos")
 
     def __init__(self, data: bytes, bit_pos: int = 0, bit_end: int | None = None) -> None:
         end = len(data) * 8 if bit_end is None else bit_end
@@ -20,6 +20,8 @@ class BitReader:
             raise BitstreamError(f"bits {bit_pos}..{end} lie outside {len(data)} bytes")
         first, last = bit_pos >> 3, (end + 7) >> 3
         # positions stay absolute in `data`; only the bytes in [pos, end) are converted
+        self._data = data
+        self._start = first * 8
         self._value = int.from_bytes(data[first:last], "big")
         self._limit = last * 8
         self.pos = bit_pos
@@ -30,11 +32,18 @@ class BitReader:
         if new > self.end:
             raise BitstreamError("read past the end of the field")
         self.pos = new
+        if n == 1 and new > self._start:
+            return (self._data[(new - 1) >> 3] >> ((-new) & 7)) & 1
         return (self._value >> (self._limit - new)) & ((1 << n) - 1)
 
     def peek(self, n: int) -> int:
         """The next n bits without consuming them, zero past the end of the data."""
-        shift = self._limit - self.pos - n
+        pos = self.pos
+        end = pos + n
+        if n <= 16 and self._start <= pos and end <= self._limit:
+            value = int.from_bytes(self._data[pos >> 3 : (end + 7) >> 3], "big")
+            return (value >> ((-end) & 7)) & ((1 << n) - 1)
+        shift = self._limit - end
         if shift >= 0:
             return (self._value >> shift) & ((1 << n) - 1)
         return (self._value << -shift) & ((1 << n) - 1)
@@ -143,10 +152,14 @@ class Huffman:
         return out
 
     def decode_signed(
-        self, bits: BitReader, count: int, symbols: list[tuple[int, ...]]
+        self, bits: BitReader, count: int,
+        variants_by_symbol: tuple[tuple[tuple[int, ...], ...], ...],
     ) -> list[int]:
-        """`count` codes for tuples of `symbols`, each followed by a sign bit per nonzero
-        magnitude (1 for negative), flattened; unrolled like `decode_run`."""
+        """Decode tuples followed by a sign bit for each nonzero magnitude.
+
+        Each symbol's variants are indexed by its transmitted sign bits, with 1
+        for negative. Return the signed tuples as a single list of values.
+        """
         table, tree, width = self._table, self._tree, self._width
         value, limit, pos = bits._value, bits._limit, bits.pos
         mask = (1 << width) - 1
@@ -162,14 +175,15 @@ class Huffman:
                 node = tree[symbol][(value >> (limit - pos - 1)) & 1]
                 pos += 1
                 leaf, symbol = node <= 0, (-node - 1 if node <= 0 else node)
-            for q in symbols[symbol]:
-                if q:
-                    pos += 1
-                    if pos > limit:
-                        raise BitstreamError("read past the end of the field")
-                    if (value >> (limit - pos)) & 1:
-                        q = -q
-                out.append(q)
+            variants = variants_by_symbol[symbol]
+            sign_mask = len(variants) - 1
+            pattern = 0
+            if sign_mask:
+                pos += sign_mask.bit_length()
+                if pos > limit:
+                    raise BitstreamError("read past the end of the field")
+                pattern = (value >> (limit - pos)) & sign_mask
+            out.extend(variants[pattern])
         if pos > bits.end:
             raise BitstreamError("read past the end of the field")
         bits.pos = pos

@@ -22,6 +22,7 @@ from soundweaver.features.soundfield.service import (
 )
 from soundweaver.ui import widgets
 from soundweaver.ui.feature import FeaturePanel
+from soundweaver.ui.track_list import TrackItem, TrackList
 
 DEFAULT_TRACKS = ("original",)
 
@@ -35,7 +36,7 @@ class SoundfieldPanel(FeaturePanel):
 
     def __init__(self, settings: QSettings, parent=None) -> None:
         super().__init__(settings, parent)
-        self.tracks = widgets.TrackList()
+        self.tracks = TrackList()
         self.tracks.changed.connect(self.changed)
 
         d = SoundfieldSpec()
@@ -169,7 +170,7 @@ class SoundfieldPanel(FeaturePanel):
             text = t("audio.original") if track.is_original else track.label
             speakers = " ".join(track_speakers(track.key, project.atmos_layout))
             tip = t("soundfield.track_tip", hint=track.hint, speakers=speakers)
-            items.append(widgets.TrackItem(track.key, text, tip))
+            items.append(TrackItem(track.key, text, tip))
         self.tracks.set_tracks(items, checked)
 
     def problem(self, ctx: PlanContext) -> str | None:
@@ -177,7 +178,7 @@ class SoundfieldPanel(FeaturePanel):
         if too_big:
             return too_big
         info = ctx.project.info
-        if info is not None and not info.atmos:
+        if info is not None and not (info.atmos or info.is_mpegh):
             return t("soundfield.not_atmos")
         if info is not None and not self._selected(ctx.project):
             return t("soundfield.prompt_pick_track")

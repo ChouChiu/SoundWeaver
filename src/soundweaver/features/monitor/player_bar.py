@@ -5,7 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleAnnouncementEvent,
+    QIcon,
+    QImage,
+    QImageReader,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -21,6 +32,20 @@ from soundweaver.core.i18n import t
 from soundweaver.core.sources import sidecar_cover
 from soundweaver.features.monitor.playback import PlaybackEngine
 from soundweaver.ui import fluent, widgets
+from soundweaver.ui.background import Latest
+
+
+def _read_cover(path: Path) -> QImage | None:
+    cover = sidecar_cover(path)
+    if cover is None:
+        return None
+    reader = QImageReader(str(cover))
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid():
+        reader.setScaledSize(size.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatio))
+    image = reader.read()
+    return None if image.isNull() else image
 
 
 class _PlaybackSlider(Slider):
@@ -73,6 +98,7 @@ class PlayerBar(QWidget):
         self.engine = engine
         self._seeking = False
         self._snapping_vol = False
+        self._cover_job = Latest(self)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         card = SimpleCardWidget(self)
@@ -106,8 +132,9 @@ class PlayerBar(QWidget):
         self.btn_prev.clicked.connect(self.prev_requested.emit)
 
         self.btn_play = ToolButton(fluent.icon("media-playback-start"), card)
-        widgets.name_control(self.btn_play, t("player.play_pause"))
+        widgets.name_control(self.btn_play, t("player.play"))
         self.btn_play.clicked.connect(self.engine.toggle_play)
+        self.btn_play.setEnabled(False)
 
         self.btn_next = TransparentToolButton(fluent.icon("media-skip-forward"), card)
         widgets.name_control(self.btn_next, t("player.next"))
@@ -136,10 +163,6 @@ class PlayerBar(QWidget):
         self.vol_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.vol_slider.valueChanged.connect(self._on_volume)
 
-        self.btn_expand = TransparentToolButton(fluent.icon("audio-speakers-symbolic"), card)
-        widgets.name_control(self.btn_expand, t("player.open_monitor"))
-        self.btn_expand.clicked.connect(self.expand_requested.emit)
-
         self._info = self._group(card, self.cover_lbl, meta_box, stretch=meta_box)
         self._transport = self._group(card, self.btn_prev, self.btn_play, self.btn_next)
         self._timeline = self._group(
@@ -149,7 +172,7 @@ class PlayerBar(QWidget):
             self.dur_lbl,
             stretch=self.seek_slider,
         )
-        self._volume = self._group(card, self.vol_slider, self.vol_lbl, self.btn_expand)
+        self._volume = self._group(card, self.vol_slider, self.vol_lbl)
         self._grid = QGridLayout(card)
         self._grid.setContentsMargins(12, 8, 12, 8)
         self._grid.setSpacing(widgets.INLINE_SPACING)
@@ -158,9 +181,11 @@ class PlayerBar(QWidget):
         self._place_groups()
 
         self._track_subtitle = ""
+        self.engine.track_loading.connect(self._on_track_loading)
         self.engine.buffering_changed.connect(self._on_buffering)
         self.engine.track_loaded.connect(self._on_track_loaded)
         self.engine.track_cleared.connect(self._on_track_cleared)
+        self.engine.load_failed.connect(self._on_load_failed)
         self.engine.state_changed.connect(self._on_state)
         self.engine.position_changed.connect(self._on_position)
 
@@ -173,6 +198,10 @@ class PlayerBar(QWidget):
         for control in controls:
             layout.addWidget(control, int(control is stretch))
         return group
+
+    def set_queue_available(self, available: bool) -> None:
+        self.btn_prev.setEnabled(available)
+        self.btn_next.setEnabled(available)
 
     def _place_groups(self) -> None:
         grid = self._grid
@@ -213,9 +242,16 @@ class PlayerBar(QWidget):
             self._wide = wide
             self._place_groups()
 
-    def _set_subtitle(self, text: str) -> None:
+    def _set_subtitle(self, text: str, *, problem: bool = False) -> None:
+        fluent.secondary(self.sub_lbl, problem=problem)
         self.sub_lbl.setText(text)
         self.sub_lbl.setToolTip(text)
+        self.title_lbl.setAccessibleDescription(text)
+
+    def _on_track_loading(self, path: Path) -> None:
+        self._on_track_cleared()
+        self.title_lbl.setText(path.stem)
+        self.title_lbl.setToolTip(path.stem)
 
     def _on_track_loaded(self, path: Path, info: AudioInfo) -> None:
         title = info.title or path.stem
@@ -223,27 +259,21 @@ class PlayerBar(QWidget):
         self.title_lbl.setToolTip(title)
         self._track_subtitle = info.artist or info.codec
         self._set_subtitle(self._track_subtitle)
-        self.seek_slider.set_duration(info.duration)
-        self.seek_slider.setEnabled(info.duration > 0)
-        self.seek_slider.setValue(0)
-        self.dur_lbl.setText(widgets.format_time(info.duration))
-        self.cover_lbl.setIcon(fluent.icon("audio-x-generic"))
-        self.cover_lbl.setIconSize(QSize(20, 20))
-        cover = sidecar_cover(path)
-        if cover is not None:
-            pix = QPixmap(str(cover))
-            if not pix.isNull():
-                badge = pix.scaled(
-                    36,
-                    36,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                left, top = (badge.width() - 36) // 2, (badge.height() - 36) // 2
-                self.cover_lbl.setIcon(QIcon(badge.copy(left, top, 36, 36)))
-                self.cover_lbl.setIconSize(QSize(36, 36))
+        self.btn_play.setEnabled(self.engine.duration > 0)
+        self._on_position(self.engine.position)
+        self._cover_job.run(lambda: _read_cover(path), self._show_cover)
+
+    def _show_cover(self, image: object) -> None:
+        if isinstance(image, QImage):
+            pix = QPixmap.fromImage(image).scaled(
+                36, 36, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+            )
+            self.cover_lbl.setIcon(QIcon(pix))
+            self.cover_lbl.setIconSize(QSize(36, 36))
 
     def _on_track_cleared(self) -> None:
+        self._cover_job.cancel()
+        self._seeking = False
         self._track_subtitle = ""
         self.title_lbl.setText(t("player.idle"))
         self.title_lbl.setToolTip("")
@@ -253,16 +283,30 @@ class PlayerBar(QWidget):
         self.seek_slider.set_duration(0)
         self.seek_slider.setValue(0)
         self.seek_slider.setEnabled(False)
+        self.btn_play.setEnabled(False)
         self.cover_lbl.setIcon(fluent.icon("audio-x-generic"))
         self.cover_lbl.setIconSize(QSize(20, 20))
 
     def _on_buffering(self, buffering: bool) -> None:
-        self._set_subtitle(t("player.buffering") if buffering else self._track_subtitle)
+        if not buffering:
+            self._set_subtitle(self._track_subtitle)
+        else:
+            self._set_subtitle(t("player.loading") if self.engine.is_loading else t("player.buffering"))
+
+    def _on_load_failed(self, message: str) -> None:
+        self._set_subtitle(t("player.load_failed"), problem=True)
+        self.sub_lbl.setToolTip(message or t("player.load_failed"))
+        description = f"{t('player.load_failed')}. {message}"
+        self.title_lbl.setAccessibleDescription(description)
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self.title_lbl, description))
 
     def _on_state(self, playing: bool) -> None:
         self.btn_play.setIcon(
             fluent.icon("media-playback-pause" if playing else "media-playback-start")
         )
+        label = t("player.pause") if playing else t("player.play")
+        self.btn_play.setAccessibleName(label)
+        self.btn_play.setToolTip(label)
 
     def _on_position(self, seconds: float) -> None:
         if self._seeking:
@@ -270,6 +314,7 @@ class PlayerBar(QWidget):
         self.pos_lbl.setText(widgets.format_time(seconds))
         dur = self.engine.duration
         if dur > 0:
+            self.seek_slider.setEnabled(True)
             self.seek_slider.set_duration(dur)
             duration_label = widgets.format_time(dur)
             if duration_label != self.dur_lbl.text():

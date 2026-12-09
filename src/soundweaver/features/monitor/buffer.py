@@ -8,12 +8,15 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
 
 from soundweaver.core.cancel import CancellationToken, ProcessingCancelled
 from soundweaver.core.paths import work_root
+
+if TYPE_CHECKING:
+    import soundfile as sf
 
 logger = logging.getLogger(__name__)
 
@@ -33,20 +36,17 @@ class PlaybackBuffer:
         self,
         sample_rate: int,
         channels: int,
-        stereo: bool,
         reader: Callable[[int], np.ndarray],
         token: CancellationToken,
         decoder: ExitStack,
     ) -> None:
         self.sample_rate = sample_rate
         self.channels = channels
-        self.stereo = stereo
-        self._width = channels + 2 if stereo else channels
         self._reader = reader
         self._token = token
         self._decoder = decoder
         # guards only the counters; file I/O happens on one dedicated handle per side
-        self._lock = Lock()
+        self._lock = Condition()
         self._scratch = tempfile.TemporaryDirectory(dir=work_root())
         self._path = Path(self._scratch.name) / "buffer.pcm"
         # unbuffered: the consumer counts on `self._frames` matching what is on disk
@@ -56,6 +56,8 @@ class PlaybackBuffer:
         self._wanted = 0
         self._eof = False
         self._error: str | None = None
+        self._producing = False
+        self._closed = False
         self.decoder_closed = Event()
 
     def start(self, start_at: float) -> None:
@@ -66,8 +68,12 @@ class PlaybackBuffer:
                 pass
             if not self._frames:
                 raise ValueError("The audio decoder produced no PCM.")
+            with self._lock:
+                self._producing = True
             Thread(target=self._produce, daemon=True).start()
         except BaseException:
+            with self._lock:
+                self._producing = False
             try:
                 self._decoder.close()
             finally:
@@ -80,7 +86,7 @@ class PlaybackBuffer:
         block = self._reader(BLOCK)
         self._token.raise_if_cancelled()
         with self._lock:
-            if self._cache.closed:
+            if self._closed or self._cache.closed:
                 return False
         if len(block) == 0:
             with self._lock:
@@ -96,26 +102,38 @@ class PlaybackBuffer:
         try:
             while not self._token.cancelled:
                 with self._lock:
-                    if self._eof:
+                    if self._eof or self._closed:
                         break
                     full = self._frames >= self._wanted + self.sample_rate * AHEAD_SECONDS
-                if full:
-                    self._token.wait(0.05)
-                elif not self._fill():
+                    if full:
+                        self._lock.wait(0.05)
+                        continue
+                if not self._fill():
                     break
         except ProcessingCancelled:
             pass
         except Exception as error:
-            if self._token.cancelled:
-                return
-            logger.exception("Playback decoder stopped before the end of the track")
-            with self._lock:
-                self._error = str(error) or type(error).__name__
+            if not self._token.cancelled:
+                logger.exception("Playback decoder stopped before the end of the track")
+                with self._lock:
+                    self._error = str(error) or type(error).__name__
         finally:
             try:
                 self._decoder.close()
             finally:
                 self.decoder_closed.set()
+                with self._lock:
+                    self._producing = False
+                    cleanup = self._closed
+                if cleanup:
+                    self._cleanup_cache()
+
+    def _cleanup_cache(self) -> None:
+        try:
+            if not self._cache.closed:
+                self._cache.close()
+        finally:
+            self._scratch.cleanup()
 
     def state(self) -> tuple[int, bool, str | None]:
         with self._lock:
@@ -124,27 +142,73 @@ class PlaybackBuffer:
     def request(self, frame: int) -> None:
         with self._lock:
             self._wanted = frame
+            self._lock.notify()
 
     def read(self, start: int, count: int) -> np.ndarray:
         with self._lock:
-            if self._view.closed:
-                return np.zeros((0, self._width), dtype=np.float32)
+            if self._closed or self._view.closed:
+                return np.zeros((0, self.channels), dtype=np.float32)
             count = max(0, min(count, self._frames - start))
             self._wanted = start + count
+            self._lock.notify()
         data = b""
         if count:
-            self._view.seek(start * self._width * 4)
-            data = self._view.read(count * self._width * 4)
-        return np.frombuffer(data, dtype="<f4").reshape(len(data) // 4 // self._width, self._width)
+            self._view.seek(start * self.channels * 4)
+            data = self._view.read(count * self.channels * 4)
+        return np.frombuffer(data, dtype="<f4").reshape(len(data) // 4 // self.channels, self.channels)
 
     def close(self) -> None:
         self._token.cancel()
         with self._lock:
-            self._view.close()
-        try:
-            self._cache.close()
-        finally:
-            self._scratch.cleanup()
+            self._closed = True
+            self._lock.notify()
+            if not self._view.closed:
+                self._view.close()
+            cleanup = not self._producing
+        if cleanup:
+            self._cleanup_cache()
+
+
+class DirectSoundFileBuffer:
+    """Zero-copy read buffer backed directly by an open SoundFile without scratch writes."""
+
+    def __init__(self, wav: sf.SoundFile, decoder: ExitStack) -> None:
+        self.sample_rate = int(wav.samplerate)
+        self.channels = int(wav.channels)
+        self._wav = wav
+        self._decoder = decoder
+        self._frames = int(wav.frames)
+        self._lock = Lock()
+        self._closed = False
+        self.decoder_closed = Event()
+        self.decoder_closed.set()
+
+    def start(self, start_at: float) -> None:
+        if not self._frames:
+            self.close()
+            raise ValueError("The audio decoder produced no PCM.")
+
+    def state(self) -> tuple[int, bool, str | None]:
+        return self._frames, True, None
+
+    def request(self, frame: int) -> None:
+        pass
+
+    def read(self, start: int, count: int) -> np.ndarray:
+        with self._lock:
+            if self._closed or count <= 0 or start < 0 or start >= self._frames:
+                return np.zeros((0, self.channels), dtype=np.float32)
+            n = min(count, self._frames - start)
+            self._wav.seek(start)
+            data = self._wav.read(n, dtype="float32", always_2d=True)
+            return np.asarray(data, dtype=np.float32)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._decoder.close()
 
 
 class AdmReadAhead:
